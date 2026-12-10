@@ -27,58 +27,113 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::err::try_vec;
-use crate::factory::gen_psi;
 use crate::sample::CwtSample;
+use crate::scale_bounds::find_peak;
 use crate::{CwtWavelet, ScaletError};
 use num_traits::AsPrimitive;
-use std::cmp::Ordering;
 use std::sync::Arc;
 
+fn check_positive<T: CwtSample>(value: T, name: &str) -> Result<(), ScaletError> {
+    // Written so that NaN fails.
+    let valid = value > T::zero() && value < T::INFINITY;
+    if !valid {
+        return Err(ScaletError::Generic(format!(
+            "{} must be positive and finite, but it was {}",
+            name, value
+        )));
+    }
+    Ok(())
+}
+
+/// Frequency of the spectral peak of the wavelet at each scale: `w_peak fs / (2 pi a)`.
 pub(crate) fn scale_to_frequencies_impl<T: CwtSample>(
     wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
     scales: &[T],
     sampling_frequency: T,
-    filter_length: usize,
 ) -> Result<Vec<T>, ScaletError>
 where
     usize: AsPrimitive<T>,
     f64: AsPrimitive<T>,
-    isize: AsPrimitive<T>,
 {
-    if filter_length == 0 {
-        return Err(ScaletError::ZeroBaseSized);
-    }
-    let psi = gen_psi(filter_length)?;
-    let mut max_indices = try_vec![0usize; scales.len()];
-    let mut current_psi = try_vec![T::zero(); filter_length];
-    for (index, &scale) in max_indices.iter_mut().zip(scales.iter()) {
-        for (dst, &psi) in current_psi.iter_mut().zip(psi.iter()) {
-            *dst = psi * scale;
-        }
-
-        // Generate the final complex FFT filter for the current scale 'a'.
-        let wavelet_fft = wavelet.make_wavelet(&current_psi)?;
-
-        if wavelet_fft.len() != filter_length {
-            return Err(ScaletError::WaveletInvalidSize(
-                filter_length,
-                wavelet_fft.len(),
-            ));
-        }
-        let idx = wavelet_fft
-            .iter()
-            .enumerate() // gives (index, &value)
-            .max_by(|a, b| a.1.re.partial_cmp(&b.1.re).unwrap_or(Ordering::Equal)) // compare values
-            .map(|(idx, _)| idx);
-
-        *index = idx.unwrap_or(0);
-    }
-
+    let peak = find_peak(&wavelet)?;
+    let factor = peak.omega / T::TWO_PI * sampling_frequency;
     let mut freqs = try_vec![T::zero(); scales.len()];
-    let idx_scale = sampling_frequency / filter_length.as_();
-    for (dst, idx) in freqs.iter_mut().zip(&max_indices) {
-        *dst = idx.as_() * idx_scale;
+    for (dst, &scale) in freqs.iter_mut().zip(scales.iter()) {
+        *dst = factor / scale;
     }
-
     Ok(freqs)
+}
+
+/// Scale at which the spectral peak of the wavelet is at each frequency: `w_peak fs / (2 pi f)`.
+pub(crate) fn frequencies_to_scales_impl<T: CwtSample>(
+    wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
+    frequencies: &[T],
+    sampling_frequency: T,
+) -> Result<Vec<T>, ScaletError>
+where
+    usize: AsPrimitive<T>,
+    f64: AsPrimitive<T>,
+{
+    check_positive(sampling_frequency, "Sampling frequency")?;
+    for &frequency in frequencies.iter() {
+        check_positive(frequency, "Frequency")?;
+    }
+    let peak = find_peak(&wavelet)?;
+    let factor = peak.omega / T::TWO_PI * sampling_frequency;
+    let mut scales = try_vec![T::zero(); frequencies.len()];
+    for (dst, &frequency) in scales.iter_mut().zip(frequencies.iter()) {
+        *dst = factor / frequency;
+    }
+    Ok(scales)
+}
+
+/// Log-spaced scales with `nv` voices per octave that cover `[min_frequency, max_frequency]`.
+///
+/// The first scale is exactly the one of `max_frequency`; scales grow by `2^(1 / nv)` until the
+/// frequency of a row reaches `min_frequency` or goes just below it.
+pub(crate) fn band_scales_impl<T: CwtSample>(
+    wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
+    sampling_frequency: T,
+    min_frequency: T,
+    max_frequency: T,
+    nv: usize,
+) -> Result<Vec<T>, ScaletError>
+where
+    usize: AsPrimitive<T>,
+    f64: AsPrimitive<T>,
+{
+    check_positive(sampling_frequency, "Sampling frequency")?;
+    check_positive(min_frequency, "Minimum frequency")?;
+    check_positive(max_frequency, "Maximum frequency")?;
+    if nv == 0 {
+        return Err(ScaletError::Generic("`nv` must be at least 1".to_string()));
+    }
+    if min_frequency > max_frequency {
+        return Err(ScaletError::Generic(format!(
+            "Minimum frequency {} is above maximum frequency {}",
+            min_frequency, max_frequency
+        )));
+    }
+    if max_frequency > sampling_frequency * 0.5f64.as_() {
+        return Err(ScaletError::Generic(format!(
+            "Maximum frequency {} is above the Nyquist frequency {}",
+            max_frequency,
+            sampling_frequency * 0.5f64.as_()
+        )));
+    }
+    let peak = find_peak(&wavelet)?;
+    let min_scale = peak.omega / T::TWO_PI * sampling_frequency / max_frequency;
+    let voices: T = nv.as_();
+    // The small tolerance keeps a band of a whole number of voices from gaining a row to rounding.
+    let steps = ((max_frequency / min_frequency).log2() * voices - 1e-4f64.as_())
+        .ceil()
+        .max(T::zero())
+        .round_to_usize();
+    let count = steps.checked_add(1).ok_or(ScaletError::PointerOverlow)?;
+    let mut scales = try_vec![T::zero(); count];
+    for (i, dst) in scales.iter_mut().enumerate() {
+        let step: T = i.as_();
+        *dst = min_scale * (step / voices).exp2();
+    }
+    Ok(scales)
 }

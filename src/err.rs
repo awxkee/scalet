@@ -29,7 +29,7 @@
 use std::error::Error;
 use std::fmt::{Debug, Display, Formatter};
 
-/// Errors that can occur during the detrending process.
+/// Errors returned when a transform is planned or executed.
 #[derive(Debug)]
 pub enum ScaletError {
     /// Indicates a failure to allocate the memory required for the resulting vector.
@@ -58,7 +58,7 @@ impl Display for ScaletError {
             ScaletError::Generic(msg) => f.write_str(msg),
             ScaletError::FftError(msg) => f.write_str(msg),
             ScaletError::InvalidInputSize(expected, got) => f.write_fmt(format_args!(
-                "Input size expected to be {expected} but is was {got}"
+                "Input size expected to be {expected} but it was {got}"
             )),
             ScaletError::ZeroBaseSized => f.write_str("Zero sized CWT is not supported"),
             ScaletError::WaveletInvalidSize(expected, actual) => f.write_fmt(format_args!(

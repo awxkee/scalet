@@ -26,17 +26,21 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::cwt_executor::CommonCwtExecutor;
+use crate::cwt_executor::{CommonCwtExecutor, WaveletCache};
 use crate::err::try_vec;
 use crate::sample::CwtSample;
-use crate::scale_bounds::find_min_max_scales;
+use crate::scale_bounds::{WaveletPeak, find_min_max_scales, find_peak};
 use crate::scales::{linear_scales, log_piecewise_scales};
-use crate::{CwtExecutor, CwtOptions, CwtWavelet, ScaleType, ScaletError};
+use crate::{CwtExecutor, CwtOptions, CwtPadding, CwtWavelet, ScaleType, ScaletError};
 use num_complex::Complex;
-use num_traits::AsPrimitive;
+use num_traits::{AsPrimitive, Zero};
 use std::sync::Arc;
 use zaft::FftDirection;
 
+/// Angular frequencies of the FFT bins in radians per sample, `2 pi k / points` with `k` running
+/// `0, 1, .., ceil(points / 2) - 1` and then through the negative frequencies up to `-1`.
+///
+/// For an even length the Nyquist bin is given the negative frequency `-pi`.
 pub(crate) fn gen_psi<T: CwtSample>(points: usize) -> Result<Vec<T>, ScaletError>
 where
     usize: AsPrimitive<T>,
@@ -45,8 +49,9 @@ where
 {
     let mut psih = try_vec![T::zero(); points];
     let recip_points = 1f64.as_() / points.as_();
+    let positive_bins = points.div_ceil(2);
     for (i, v) in psih.iter_mut().enumerate() {
-        let idx = if i < points / 2 {
+        let idx = if i < positive_bins {
             i as isize
         } else {
             i as isize - points as isize
@@ -55,6 +60,64 @@ where
         *v = w;
     }
     Ok(psih)
+}
+
+/// `1 / N` for L1 and `sqrt(scale) / N` for L2: the factor that turns the unnormalized inverse FFT
+/// of `X[k] conj(psi^(scale w_k))` into the wavelet coefficients.
+#[inline]
+pub(crate) fn norm_factor<T: CwtSample>(l1_norm: bool, fft_length: usize, scale: T) -> T
+where
+    usize: AsPrimitive<T>,
+    f64: AsPrimitive<T>,
+{
+    let recip: T = 1.0f64.as_() / fft_length.as_();
+    if l1_norm { recip } else { recip * scale.sqrt() }
+}
+
+fn validate_scales<T: CwtSample>(scales: &[T]) -> Result<(), ScaletError> {
+    if scales.is_empty() {
+        return Err(ScaletError::Generic(
+            "At least one scale is required".to_string(),
+        ));
+    }
+    for &scale in scales.iter() {
+        // Written so that NaN fails.
+        let valid = scale > T::zero() && scale < T::INFINITY;
+        if !valid {
+            return Err(ScaletError::Generic(format!(
+                "Scales must be positive and finite, but one of them is {}",
+                scale
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Weight of each row in a sum over scales that approximates `integral W(a, b) da / a`:
+/// `d(ln a)` by central differences, divided by `sqrt(a)` for L2-normalized coefficients.
+fn scale_weights<T: CwtSample>(scales: &[T], l1_norm: bool) -> Result<Vec<T>, ScaletError>
+where
+    f64: AsPrimitive<T>,
+{
+    let mut weights = try_vec![T::one(); scales.len()];
+    let last = scales.len() - 1;
+    for (i, dst) in weights.iter_mut().enumerate() {
+        let mut weight = if last == 0 {
+            T::one()
+        } else if i == 0 {
+            (scales[1] / scales[0]).ln()
+        } else if i == last {
+            (scales[last] / scales[last - 1]).ln()
+        } else {
+            0.5f64.as_() * (scales[i + 1] / scales[i - 1]).ln()
+        }
+        .abs();
+        if !l1_norm {
+            weight = weight / scales[i].sqrt();
+        }
+        *dst = weight;
+    }
+    Ok(weights)
 }
 
 pub(crate) fn create_cwt<T: CwtSample>(
@@ -71,46 +134,162 @@ where
     if filter_size == 0 {
         return Err(ScaletError::ZeroBaseSized);
     }
-    let scale_bounds = find_min_max_scales(wavelet.clone(), -0.5f64.as_())?;
+    if options.nv == 0 {
+        return Err(ScaletError::Generic("`nv` must be at least 1".to_string()));
+    }
+    let peak = find_peak(&wavelet)?;
+    let scale_bounds = find_min_max_scales(wavelet.clone(), &peak, -0.5f64.as_())?;
     let scales = match scale_type {
         ScaleType::Log => {
             log_piecewise_scales(scale_bounds.min, scale_bounds.max, options.nv.as_())?
         }
-        ScaleType::Linear => linear_scales(scale_bounds.min, scale_bounds.max, options.nv.as_())?,
+        ScaleType::Linear => linear_scales(scale_bounds.min, scale_bounds.max, options.nv)?,
     };
-    let fft_forward = T::make_fft(filter_size, FftDirection::Forward)?;
-    let fft_inverse = T::make_fft(filter_size, FftDirection::Inverse)?;
-    let psi = gen_psi(filter_size)?;
-    let scratch_length = fft_inverse
+    build_executor(
+        wavelet,
+        peak,
+        filter_size,
+        scales,
+        options.l1_norm,
+        options.full_cache,
+        CwtPadding::None,
+    )
+}
+
+pub(crate) fn create_cwt_with_scales<T: CwtSample>(
+    wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
+    filter_size: usize,
+    scales: &[T],
+    l1_norm: bool,
+    full_cache: bool,
+    padding: CwtPadding,
+) -> Result<Arc<dyn CwtExecutor<T> + Send + Sync>, ScaletError>
+where
+    usize: AsPrimitive<T>,
+    f64: AsPrimitive<T>,
+    isize: AsPrimitive<T>,
+{
+    if filter_size == 0 {
+        return Err(ScaletError::ZeroBaseSized);
+    }
+    let mut owned_scales = try_vec![T::zero(); scales.len()];
+    owned_scales.copy_from_slice(scales);
+    let peak = find_peak(&wavelet)?;
+    build_executor(
+        wavelet,
+        peak,
+        filter_size,
+        owned_scales,
+        l1_norm,
+        full_cache,
+        padding,
+    )
+}
+
+fn build_executor<T: CwtSample>(
+    wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
+    peak: WaveletPeak<T>,
+    filter_size: usize,
+    scales: Vec<T>,
+    l1_norm: bool,
+    full_cache: bool,
+    padding: CwtPadding,
+) -> Result<Arc<dyn CwtExecutor<T> + Send + Sync>, ScaletError>
+where
+    usize: AsPrimitive<T>,
+    f64: AsPrimitive<T>,
+    isize: AsPrimitive<T>,
+{
+    validate_scales(&scales)?;
+    let padded = padding != CwtPadding::None;
+    // A padded signal is extended to twice its length: half a length before it, the rest after.
+    let (fft_length, pad_left) = if padded {
+        (
+            filter_size
+                .checked_mul(2)
+                .ok_or(ScaletError::PointerOverlow)?,
+            filter_size / 2,
+        )
+    } else {
+        (filter_size, 0)
+    };
+    let table_length = fft_length
+        .checked_mul(scales.len())
+        .ok_or(ScaletError::PointerOverlow)?;
+
+    let fft_forward = T::make_fft(fft_length, FftDirection::Forward)?;
+    let fft_inverse = T::make_fft(fft_length, FftDirection::Inverse)?;
+    let psi = gen_psi(fft_length)?;
+    let fft_scratch_length = fft_inverse
         .scratch_length()
         .max(fft_forward.scratch_length());
-    let cached_wavelet: Vec<Complex<T>> = if options.full_cache {
-        let mut built_wavelets: Vec<Complex<T>> = Vec::new();
-        built_wavelets
-            .try_reserve_exact(filter_size * scales.len())
-            .map_err(|_| ScaletError::Allocation(filter_size * scales.len()))?;
-        let mut current_psi = vec![T::zero(); filter_size];
-        for &scale in scales.iter() {
-            for (dst, &psi) in current_psi.iter_mut().zip(psi.iter()) {
-                *dst = psi * scale;
+    let real_wavelet = wavelet.is_real();
+
+    let cache = if full_cache {
+        let mut current = try_vec![Complex::<T>::zero(); fft_length];
+        if real_wavelet {
+            // The conjugate of a real value is the value itself, so the row normalization can be
+            // folded into the table and one real number per bin is enough.
+            let mut gains: Vec<T> = Vec::new();
+            gains
+                .try_reserve_exact(table_length)
+                .map_err(|_| ScaletError::Allocation(table_length))?;
+            for &scale in scales.iter() {
+                wavelet.make_scaled_wavelet_into(&psi, scale, &mut current)?;
+                let norm = norm_factor(l1_norm, fft_length, scale);
+                gains.extend(current.iter().map(|w| w.re * norm));
             }
-            let wavelet_fft = wavelet.make_wavelet(&current_psi)?;
-            built_wavelets.extend_from_slice(&wavelet_fft);
+            WaveletCache::Real(gains)
+        } else {
+            let mut built_wavelets: Vec<Complex<T>> = Vec::new();
+            built_wavelets
+                .try_reserve_exact(table_length)
+                .map_err(|_| ScaletError::Allocation(table_length))?;
+            for &scale in scales.iter() {
+                wavelet.make_scaled_wavelet_into(&psi, scale, &mut current)?;
+                built_wavelets.extend_from_slice(&current);
+            }
+            WaveletCache::Complex(built_wavelets)
         }
-        built_wavelets
     } else {
-        vec![]
+        WaveletCache::None
     };
+
+    // Layout of the scratch buffer: signal spectrum, one padded row (padded plans only), one
+    // wavelet (plans without a cache only), FFT scratch.
+    let mut scratch_length = fft_scratch_length
+        .checked_add(fft_length)
+        .ok_or(ScaletError::PointerOverlow)?;
+    if padded {
+        scratch_length = scratch_length
+            .checked_add(fft_length)
+            .ok_or(ScaletError::PointerOverlow)?;
+    }
+    if matches!(cache, WaveletCache::None) {
+        scratch_length = scratch_length
+            .checked_add(fft_length)
+            .ok_or(ScaletError::PointerOverlow)?;
+    }
+
+    let weights = scale_weights(&scales, l1_norm)?;
+
     Ok(Arc::new(CommonCwtExecutor {
         wavelet,
         fft_forward,
         fft_inverse,
         scales,
+        weights,
         psi,
         execution_length: filter_size,
-        l1_norm: options.l1_norm,
+        fft_length,
+        pad_left,
+        padding,
+        l1_norm,
+        real_wavelet,
+        peak_omega: peak.omega,
         complex_arithmetic: T::spectrum_arithmetic(),
+        fft_scratch_length,
         scratch_length,
-        built_wavelets: cached_wavelet,
+        cache,
     }))
 }

@@ -28,19 +28,60 @@
  */
 use crate::err::ScaletError;
 use num_complex::Complex;
+use std::ops::Mul;
 
 /// A trait defining the required behavior for any wavelet used in the Continuous Wavelet Transform (CWT)
 /// executor.
+///
+/// A wavelet is described by its Fourier transform `psi^(omega)`, with `omega` in radians. The executor
+/// samples it at `scale * omega_k`, where `omega_k` are the angular frequencies of the FFT bins in
+/// radians per sample, so a scale is measured in samples.
 pub trait CwtWavelet<T> {
     /// Generates the complex-valued Fourier Transform (psi\omega) of the scaled wavelet filter
     /// for a given set of angular frequencies.
     ///
-    /// This function is typically called inside the main CWT loop for each scale parameter (a).
-    /// The resulting vector is used for element-wise multiplication with the signal's FFT.
+    /// The returned vector must have exactly `omegas.len()` elements.
     ///
     /// # Arguments
     ///
-    /// * `omegas`: A slice of angular frequencies (omega_k) corresponding to the FFT bins.
+    /// * `omegas`: A slice of angular frequencies (omega_k), already multiplied by the scale.
     fn make_wavelet(&self, omegas: &[T]) -> Result<Vec<Complex<T>>, ScaletError>;
+
+    /// Frequency of the spectral peak of the wavelet in cycles per unit time (`omega_peak / 2 pi`).
+    ///
+    /// The executor does not rely on this value: it locates the peak of `make_wavelet` numerically.
     fn center_frequency(&self) -> T;
+
+    /// Writes `psi^(omega * scale)` for every `omega` into `out`.
+    ///
+    /// This is what the executor calls once per scale when the wavelets are not cached. The default
+    /// implementation goes through [`make_wavelet`](Self::make_wavelet) and allocates twice; implement
+    /// it to keep the transform allocation-free. It must produce exactly the values
+    /// `make_wavelet` produces for the inputs `omega * scale`.
+    fn make_scaled_wavelet_into(
+        &self,
+        omegas: &[T],
+        scale: T,
+        out: &mut [Complex<T>],
+    ) -> Result<(), ScaletError>
+    where
+        T: Copy + Mul<T, Output = T>,
+    {
+        let scaled: Vec<T> = omegas.iter().map(|&w| w * scale).collect();
+        let wavelet = self.make_wavelet(&scaled)?;
+        if wavelet.len() != out.len() {
+            return Err(ScaletError::WaveletInvalidSize(out.len(), wavelet.len()));
+        }
+        out.copy_from_slice(&wavelet);
+        Ok(())
+    }
+
+    /// Whether `psi^` is purely real for every input (imaginary part exactly zero).
+    ///
+    /// When `true` the executor multiplies the signal spectrum by a real gain instead of a complex
+    /// number and stores cached wavelets as real values, which halves their memory. Returning `true`
+    /// for a wavelet with a non-zero imaginary part silently drops that part.
+    fn is_real(&self) -> bool {
+        false
+    }
 }

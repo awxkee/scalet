@@ -62,7 +62,7 @@ impl NeonStoreF {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    pub(crate) fn load(data: &[Complex<f32>]) -> Self {
+    pub(crate) fn load(data: &[Complex<f32>; 2]) -> Self {
         unsafe { Self::raw(vld1q_f32(data.as_ptr().cast())) }
     }
 
@@ -109,7 +109,7 @@ impl NeonStoreF {
 
     #[inline]
     #[target_feature(enable = "neon")]
-    pub(crate) fn write(&self, data: &mut [Complex<f32>]) {
+    pub(crate) fn write(&self, data: &mut [Complex<f32>; 2]) {
         unsafe { vst1q_f32(data.as_mut_ptr().cast(), self.v) }
     }
 
@@ -126,5 +126,25 @@ impl Mul<NeonStoreF> for NeonStoreF {
     #[inline(always)]
     fn mul(self, rhs: NeonStoreF) -> Self::Output {
         unsafe { Self::raw(vmulq_f32(self.v, rhs.v)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[target_feature(enable = "neon")]
+    unsafe fn load_write_round_trip_impl() {
+        let input = [Complex::new(1.0, 2.0), Complex::new(3.0, 4.0)];
+        let mut output = [Complex::new(0.0, 0.0); 2];
+
+        NeonStoreF::load(&input).write(&mut output);
+
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn load_write_round_trip() {
+        unsafe { load_write_round_trip_impl() }
     }
 }

@@ -43,14 +43,14 @@ impl ComplexArithmetic<f64> for Sse42SpectrumF64 {
         normalize_value: f64,
     ) {
         unsafe {
-            self.mul_by_b_conj_normalize(dst, input, other, normalize_value);
+            self.mul_by_b_conj_normalize_impl(dst, input, other, normalize_value);
         }
     }
 }
 
 impl Sse42SpectrumF64 {
     #[target_feature(enable = "sse4.2")]
-    fn mul_by_b_conj_normalize(
+    fn mul_by_b_conj_normalize_impl(
         &self,
         dst: &mut [Complex<f64>],
         input: &[Complex<f64>],

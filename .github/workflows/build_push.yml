@@ -106,7 +106,9 @@ jobs:
 
   tests_x86_sse_isolated:
     name: Testing x86 SSE isolated
-    runs-on: ubuntu-latest
+    # ubuntu-26.04+ ships x86-64-v3 (AVX2) system libraries, which SIGILL under
+    # `qemu-x86_64 -cpu Nehalem` before any test code runs; keep a v1/v2 userland.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@nightly

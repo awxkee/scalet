@@ -70,17 +70,16 @@ where
     }
 }
 
-impl<T: CwtSample> CwtWavelet<T> for HhhatWavelet<T>
+impl<T: CwtSample> HhhatWavelet<T>
 where
     f64: AsPrimitive<T>,
 {
-    fn make_wavelet(&self, omegas: &[T]) -> Result<Vec<Complex<T>>, ScaletError> {
-        let mut out = try_vec![Complex::<T>::zero(); omegas.len()];
-
+    #[inline(always)]
+    fn fill(&self, out: &mut [Complex<T>], omegas: impl Iterator<Item = T>) {
         let c1 = T::TWO_OVER_5_SQ_PI_POWER_M0_25;
         let c0 = -0.5f64.as_();
 
-        for (dst, &w) in out.iter_mut().zip(omegas.iter()) {
+        for (dst, w) in out.iter_mut().zip(omegas) {
             let dwmu = w - self.mu;
             let dw2 = dwmu * dwmu;
             let sign_dw = if dwmu == T::zero() {
@@ -91,11 +90,39 @@ where
             let a = c1 * (dwmu * (1f64.as_() + dwmu) * (c0 * dw2).exp()) * (1f64.as_() + sign_dw);
             *dst = Complex::new(a, T::zero());
         }
+    }
+}
 
+impl<T: CwtSample> CwtWavelet<T> for HhhatWavelet<T>
+where
+    f64: AsPrimitive<T>,
+{
+    fn make_wavelet(&self, omegas: &[T]) -> Result<Vec<Complex<T>>, ScaletError> {
+        let mut out = try_vec![Complex::<T>::zero(); omegas.len()];
+        self.fill(&mut out, omegas.iter().copied());
         Ok(out)
     }
 
+    /// The spectrum `d (1 + d) exp(-d^2 / 2)`, `d = w - mu > 0`, peaks where
+    /// `d^3 + d^2 - 2 d - 1 = 0`, i.e. at `d = 2 cos(2 pi / 7) = 1.2469796`.
     fn center_frequency(&self) -> T {
-        self.mu / T::TWO_PI
+        (self.mu + 1.246979603717467f64.as_()) / T::TWO_PI
+    }
+
+    fn make_scaled_wavelet_into(
+        &self,
+        omegas: &[T],
+        scale: T,
+        out: &mut [Complex<T>],
+    ) -> Result<(), ScaletError> {
+        if omegas.len() != out.len() {
+            return Err(ScaletError::WaveletInvalidSize(out.len(), omegas.len()));
+        }
+        self.fill(out, omegas.iter().map(|&w| w * scale));
+        Ok(())
+    }
+
+    fn is_real(&self) -> bool {
+        true
     }
 }

@@ -26,12 +26,13 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::complex_arith::ComplexArithmetic;
+use crate::complex_arith::{ComplexArithmetic, mul_by_real, mul_by_real_part_normalize};
 use crate::err::try_vec;
+use crate::factory::norm_factor;
 use crate::mla::fmla;
 use crate::sample::CwtSample;
 use crate::{
-    BufferStoreMut, CwtExecutor, CwtWavelet, ScaletError, ScaletFrame, ScaletFrameMut,
+    BufferStoreMut, CwtExecutor, CwtPadding, CwtWavelet, ScaletError, ScaletFrame, ScaletFrameMut,
     SynchrosqueezeOptions,
 };
 use num_complex::Complex;
@@ -39,17 +40,40 @@ use num_traits::{AsPrimitive, Zero};
 use std::sync::Arc;
 use zaft::FftExecutor;
 
+/// Wavelet spectra computed when the plan is created, one row of `fft_length` values per scale.
+pub(crate) enum WaveletCache<T> {
+    /// Nothing is cached: every execution evaluates the wavelet for every scale.
+    None,
+    /// A real wavelet, already multiplied by the normalization factor of its row.
+    Real(Vec<T>),
+    /// A complex wavelet, not normalized.
+    Complex(Vec<Complex<T>>),
+}
+
 pub(crate) struct CommonCwtExecutor<T> {
     pub(crate) wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
     pub(crate) fft_forward: Arc<dyn FftExecutor<T> + Send + Sync>,
     pub(crate) fft_inverse: Arc<dyn FftExecutor<T> + Send + Sync>,
     pub(crate) complex_arithmetic: Arc<dyn ComplexArithmetic<T> + Send + Sync>,
     pub(crate) scales: Vec<T>,
+    /// Weight of each row in a sum over scales, see `factory::scale_weights`.
+    pub(crate) weights: Vec<T>,
+    /// Angular frequencies of the FFT bins, `fft_length` of them.
     pub(crate) psi: Vec<T>,
+    /// Length of the signal and of each output row.
     pub(crate) execution_length: usize,
+    /// Length of the transforms: `execution_length`, or twice that for a padded plan.
+    pub(crate) fft_length: usize,
+    /// Number of padding samples before the signal.
+    pub(crate) pad_left: usize,
+    pub(crate) padding: CwtPadding,
     pub(crate) l1_norm: bool,
+    pub(crate) real_wavelet: bool,
+    /// Position of the spectral peak of the wavelet, rad.
+    pub(crate) peak_omega: T,
+    pub(crate) fft_scratch_length: usize,
     pub(crate) scratch_length: usize,
-    pub(crate) built_wavelets: Vec<Complex<T>>,
+    pub(crate) cache: WaveletCache<T>,
 }
 
 impl<T: CwtSample> CommonCwtExecutor<T>
@@ -57,18 +81,101 @@ where
     f64: AsPrimitive<T>,
     usize: AsPrimitive<T>,
 {
+    #[inline]
+    fn is_padded(&self) -> bool {
+        self.padding != CwtPadding::None
+    }
+
+    fn new_frame(&self) -> Result<ScaletFrameMut<'static, Complex<T>>, ScaletError> {
+        let height = self.scales.len();
+        let total = height
+            .checked_mul(self.execution_length)
+            .ok_or(ScaletError::PointerOverlow)?;
+        Ok(ScaletFrameMut {
+            data: BufferStoreMut::Owned(try_vec![Complex::zero(); total]),
+            height,
+            width: self.execution_length,
+        })
+    }
+
+    /// Fills the padding around the signal, which occupies `buffer[pad_left..pad_left + n]`.
+    fn apply_padding(&self, buffer: &mut [Complex<T>]) {
+        let n = self.execution_length;
+        let left = self.pad_left;
+        let right = self.fft_length - left - n;
+        match self.padding {
+            CwtPadding::None => {}
+            CwtPadding::Zero => {
+                buffer[..left].fill(Complex::zero());
+                buffer[left + n..].fill(Complex::zero());
+            }
+            CwtPadding::Reflect => {
+                // Mirror about the edges with the edge sample repeated. `left` and `right` never
+                // exceed `n`, and together with the signal they form one period of its even
+                // extension, so the circular transform sees no jump anywhere.
+                for i in 0..left {
+                    buffer[i] = buffer[2 * left - 1 - i];
+                }
+                for j in 0..right {
+                    buffer[left + n + j] = buffer[left + n - 1 - j];
+                }
+            }
+        }
+    }
+
+    /// `dst = spectrum * conj(wavelet of row) * normalization`, ready for the inverse FFT.
+    #[inline]
+    fn fill_row(
+        &self,
+        row: usize,
+        scale: T,
+        spectrum: &[Complex<T>],
+        dst: &mut [Complex<T>],
+        wavelet_buffer: &mut [Complex<T>],
+    ) -> Result<(), ScaletError> {
+        let length = self.fft_length;
+        match &self.cache {
+            WaveletCache::Real(gains) => {
+                mul_by_real(dst, spectrum, &gains[row * length..(row + 1) * length]);
+            }
+            WaveletCache::Complex(wavelets) => {
+                self.complex_arithmetic.mul_by_b_conj_normalize(
+                    dst,
+                    spectrum,
+                    &wavelets[row * length..(row + 1) * length],
+                    norm_factor(self.l1_norm, length, scale),
+                );
+            }
+            WaveletCache::None => {
+                // Dilation: the wavelet at scale `a` is `psi^(a w)`.
+                self.wavelet
+                    .make_scaled_wavelet_into(&self.psi, scale, wavelet_buffer)?;
+                let norm = norm_factor(self.l1_norm, length, scale);
+                if self.real_wavelet {
+                    mul_by_real_part_normalize(dst, spectrum, wavelet_buffer, norm);
+                } else {
+                    self.complex_arithmetic.mul_by_b_conj_normalize(
+                        dst,
+                        spectrum,
+                        wavelet_buffer,
+                        norm,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the transform. `load` writes the signal into the slice it is given, which has
+    /// `execution_length` elements.
     fn execute_impl(
         &self,
         into: &mut ScaletFrameMut<'_, Complex<T>>,
-        signal_fft: &mut [Complex<T>],
         scratch: &mut [Complex<T>],
+        load: impl FnOnce(&mut [Complex<T>]),
     ) -> Result<(), ScaletError> {
-        if self.execution_length != signal_fft.len() {
-            return Err(ScaletError::InvalidInputSize(
-                self.execution_length,
-                signal_fft.len(),
-            ));
-        }
+        let n = self.execution_length;
+        let fft_length = self.fft_length;
 
         if scratch.len() < self.scratch_length {
             return Err(ScaletError::InvalidScratchSize(
@@ -76,37 +183,20 @@ where
                 scratch.len(),
             ));
         }
-
-        let (scratch, _) = scratch.split_at_mut(self.scratch_length);
-
-        // 1. Transform the input signal into the frequency domain (Spectral Domain).
-        // This is the first step of the FFT-based convolution theorem.
-        self.fft_forward
-            .execute_with_scratch(signal_fft, scratch)
-            .map_err(|x| ScaletError::FftError(x.to_string()))?;
-
-        // Frequency vector
-        let scales = self.view_scales();
-
-        // Initialize temporary vectors and the final result structure.
-        // current_psi: Workspace for the wavelet filter in the frequency domain for the current scale.
-        let mut current_psi = try_vec![T::zero(); self.execution_length];
-        // result: The final CWT drawing [num_scales][signal_length], storing complex coefficients.
-
-        if self.execution_length != into.width {
+        if n != into.width {
             return Err(ScaletError::InvalidFrame(
                 format_args!(
                     "Invalid frame width, expected {} but it was {}",
-                    self.execution_length, into.width
+                    n, into.width
                 )
                 .to_string(),
             ));
         }
-        if scales.len() != into.height {
+        if self.scales.len() != into.height {
             return Err(ScaletError::InvalidFrame(
                 format_args!(
                     "Invalid frame height, expected {} but it was {}",
-                    scales.len(),
+                    self.scales.len(),
                     into.height
                 )
                 .to_string(),
@@ -114,110 +204,101 @@ where
         }
         into.validate()?;
 
-        if self.built_wavelets.is_empty() {
-            for (&scale, v_dst) in scales.iter().zip(
-                into.data
-                    .borrow_mut()
-                    .chunks_exact_mut(self.execution_length),
-            ) {
-                // --- Step 1: Prepare Wavelet Filter for Convolution ---
+        let padded = self.is_padded();
+        let (spectrum, rest) = scratch.split_at_mut(fft_length);
+        let (row_buffer, rest) = rest.split_at_mut(if padded { fft_length } else { 0 });
+        let (wavelet_buffer, rest) =
+            rest.split_at_mut(if matches!(self.cache, WaveletCache::None) {
+                fft_length
+            } else {
+                0
+            });
+        let fft_scratch = &mut rest[..self.fft_scratch_length];
 
-                // Adjust the pre-calculated base phases (self.psi) by the current scale 'a'.
-                // This implements the dilation property of the wavelet in the frequency domain.
-                // The frequency-domain wavelet is scaled by 1/a, and its amplitude is scaled by 'a'.
-                for (dst, &psi) in current_psi.iter_mut().zip(self.psi.iter()) {
-                    *dst = psi * scale;
-                }
+        // 1. Signal spectrum. The transform is the convolution of the signal with each scaled
+        // wavelet, computed as a product of spectra.
+        load(&mut spectrum[self.pad_left..self.pad_left + n]);
+        self.apply_padding(spectrum);
+        self.fft_forward
+            .execute_with_scratch(spectrum, fft_scratch)
+            .map_err(|x| ScaletError::FftError(x.to_string()))?;
 
-                // Generate the final complex FFT filter for the current scale 'a'.
-                let wavelet_fft = self.wavelet.make_wavelet(&current_psi)?;
-
-                if wavelet_fft.len() != self.execution_length {
-                    return Err(ScaletError::WaveletInvalidSize(
-                        self.execution_length,
-                        wavelet_fft.len(),
-                    ));
-                }
-
-                // --- Step 2: Perform Convolution via Frequency-Domain Multiplication ---
-
-                // Multiply the Signal FFT by the (conjugate of the) Wavelet FFT element-wise.
-                // This is the core convolution theorem: IFFT(F(x) * F(y)) = x * y
-                // additionally we'll normalize in this step as a part of optimization
-
-                // Calculate the overall normalization factor (including the IFFT factor and CWT factor).
-                let norm_factor = if self.l1_norm {
-                    // L1 Normalization (Amplitude/Area): Typically divides by 'a' (scale).
-                    // This current implementation only corrects for the unscaled IFFT (1/N).
-                    1.0f64.as_() / v_dst.len().as_()
-                } else {
-                    // L2 Normalization (Energy)
-                    1.0f64.as_() / (v_dst.len().as_() * scale.sqrt())
-                };
-
-                // input * other.conj() * normalize_value
-                self.complex_arithmetic.mul_by_b_conj_normalize(
-                    v_dst,
-                    signal_fft,
-                    &wavelet_fft,
-                    norm_factor,
-                );
-
-                // --- Step 3: Inverse Transform to the Time Domain ---
-
-                // Perform the Inverse FFT (IFFT) to transform the resulting spectrum back to the time domain.
-                // The result in v_dst is the complex CWT coefficients Wx(a, b) at the current scale 'a'.
+        // 2. For each scale: multiply by the conjugate wavelet spectrum (normalization included)
+        // and go back to the time domain. The row is then W(a, b) for this scale.
+        for (row, (&scale, v_dst)) in self
+            .scales
+            .iter()
+            .zip(into.data.borrow_mut().chunks_exact_mut(n))
+            .enumerate()
+        {
+            if padded {
+                self.fill_row(row, scale, spectrum, row_buffer, wavelet_buffer)?;
                 self.fft_inverse
-                    .execute_with_scratch(v_dst, scratch)
+                    .execute_with_scratch(row_buffer, fft_scratch)
                     .map_err(|x| ScaletError::FftError(x.to_string()))?;
-            }
-        } else {
-            for ((&scale, wavelet_fft), v_dst) in self
-                .scales
-                .iter()
-                .zip(self.built_wavelets.chunks_exact(self.execution_length))
-                .zip(
-                    into.data
-                        .borrow_mut()
-                        .chunks_exact_mut(self.execution_length),
-                )
-            {
-                // --- Step 2: Perform Convolution via Frequency-Domain Multiplication ---
-
-                // Multiply the Signal FFT by the (conjugate of the) Wavelet FFT element-wise.
-                // This is the core convolution theorem: IFFT(F(x) * F(y)) = x * y
-                // additionally we'll normalize in this step as a part of optimization
-
-                // Calculate the overall normalization factor (including the IFFT factor and CWT factor).
-                let norm_factor = if self.l1_norm {
-                    // L1 Normalization (Amplitude/Area): Typically divides by 'a' (scale).
-                    // This current implementation only corrects for the unscaled IFFT (1/N).
-                    1.0f64.as_() / v_dst.len().as_()
-                } else {
-                    // L2 Normalization (Energy)
-                    1.0f64.as_() / (v_dst.len().as_() * scale.sqrt())
-                };
-
-                // input * other.conj() * normalize_value
-                self.complex_arithmetic.mul_by_b_conj_normalize(
-                    v_dst,
-                    signal_fft,
-                    wavelet_fft,
-                    norm_factor,
-                );
-
-                // --- Step 3: Inverse Transform to the Time Domain ---
-
-                // Perform the Inverse FFT (IFFT) to transform the resulting spectrum back to the time domain.
-                // The result in v_dst is the complex CWT coefficients Wx(a, b) at the current scale 'a'.
+                v_dst.copy_from_slice(&row_buffer[self.pad_left..self.pad_left + n]);
+            } else {
+                self.fill_row(row, scale, spectrum, v_dst, wavelet_buffer)?;
                 self.fft_inverse
-                    .execute_with_scratch(v_dst, scratch)
+                    .execute_with_scratch(v_dst, fft_scratch)
                     .map_err(|x| ScaletError::FftError(x.to_string()))?;
             }
         }
 
         Ok(())
     }
+
+    fn check_input_length(&self, length: usize) -> Result<(), ScaletError> {
+        if self.execution_length != length {
+            return Err(ScaletError::InvalidInputSize(self.execution_length, length));
+        }
+        Ok(())
+    }
+
+    /// Frequency of the spectral peak of the wavelet at `scale`.
+    #[inline]
+    fn scale_frequency(&self, scale: T, sample_rate: T) -> T {
+        // The same operations, in the same order, as `freqs::scale_to_frequencies_impl`.
+        self.peak_omega / T::TWO_PI * sample_rate / scale
+    }
+
+    /// Lowest and highest row frequency.
+    fn frequency_range(&self, sample_rate: T) -> (T, T) {
+        let mut min_scale = self.scales[0];
+        let mut max_scale = self.scales[0];
+        for &scale in self.scales.iter() {
+            if scale < min_scale {
+                min_scale = scale;
+            }
+            if scale > max_scale {
+                max_scale = scale;
+            }
+        }
+        (
+            self.scale_frequency(max_scale, sample_rate),
+            self.scale_frequency(min_scale, sample_rate),
+        )
+    }
+
+    fn check_sample_rate(sample_rate: T) -> Result<(), ScaletError> {
+        // Written so that NaN fails.
+        let valid = sample_rate > T::zero() && sample_rate < T::INFINITY;
+        if !valid {
+            return Err(ScaletError::Generic(format!(
+                "Sample rate must be positive and finite, but it was {}",
+                sample_rate
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Phase advance from `from` to `to`, in `(-pi, pi]`.
+#[inline(always)]
+fn phase_advance<T: CwtSample>(to: Complex<T>, from: Complex<T>) -> T {
+    let re = fmla(to.re, from.re, to.im * from.im);
+    let im = fmla(to.im, from.re, -(to.re * from.im));
+    im.atan2(re)
 }
 
 impl<T: CwtSample> CwtExecutor<T> for CommonCwtExecutor<T>
@@ -226,16 +307,9 @@ where
     usize: AsPrimitive<T>,
 {
     fn execute(&self, input: &[T]) -> Result<ScaletFrameMut<'_, Complex<T>>, ScaletError> {
-        let mut frame = ScaletFrameMut {
-            data: BufferStoreMut::Owned(
-                try_vec![Complex::zero(); self.view_scales().len() * self.execution_length],
-            ),
-            height: self.view_scales().len(),
-            width: self.execution_length,
-        };
-
+        self.check_input_length(input.len())?;
+        let mut frame = self.new_frame()?;
         let mut scratch = try_vec![Complex::zero(); self.scratch_length];
-
         self.execute_with_scratch(input, &mut frame, &mut scratch)?;
         Ok(frame)
     }
@@ -246,44 +320,22 @@ where
         into_frame: &mut ScaletFrameMut<'_, Complex<T>>,
         scratch: &mut [Complex<T>],
     ) -> Result<(), ScaletError> {
-        if self.execution_length != input.len() {
-            return Err(ScaletError::InvalidInputSize(
-                self.execution_length,
-                input.len(),
-            ));
-        }
-
-        let mut signal_fft: Vec<Complex<T>> = try_vec![Complex::<T>::default(); input.len()];
-        for (dst, &src) in signal_fft.iter_mut().zip(input.iter()) {
-            *dst = Complex::new(src, Zero::zero());
-        }
-        self.execute_impl(into_frame, &mut signal_fft, scratch)?;
-        Ok(())
+        self.check_input_length(input.len())?;
+        self.execute_impl(into_frame, scratch, |dst| {
+            for (dst, &src) in dst.iter_mut().zip(input.iter()) {
+                *dst = Complex::new(src, Zero::zero());
+            }
+        })
     }
 
     fn execute_complex(
         &self,
         input: &[Complex<T>],
     ) -> Result<ScaletFrameMut<'_, Complex<T>>, ScaletError> {
-        if self.execution_length != input.len() {
-            return Err(ScaletError::InvalidInputSize(
-                self.execution_length,
-                input.len(),
-            ));
-        }
-
-        let mut frame = ScaletFrameMut {
-            data: BufferStoreMut::Owned(
-                try_vec![Complex::zero(); self.view_scales().len() * self.execution_length],
-            ),
-            height: self.view_scales().len(),
-            width: self.execution_length,
-        };
-
+        self.check_input_length(input.len())?;
+        let mut frame = self.new_frame()?;
         let mut scratch = try_vec![Complex::zero(); self.scratch_length];
-
-        let mut signal_fft = input.to_vec();
-        self.execute_impl(&mut frame, &mut signal_fft, &mut scratch)?;
+        self.execute_complex_with_scratch(input, &mut frame, &mut scratch)?;
         Ok(frame)
     }
 
@@ -293,16 +345,8 @@ where
         into: &mut ScaletFrameMut<'_, Complex<T>>,
         scratch: &mut [Complex<T>],
     ) -> Result<(), ScaletError> {
-        if self.execution_length != input.len() {
-            return Err(ScaletError::InvalidInputSize(
-                self.execution_length,
-                input.len(),
-            ));
-        }
-
-        let mut signal_fft = input.to_vec();
-        self.execute_impl(into, &mut signal_fft, scratch)?;
-        Ok(())
+        self.check_input_length(input.len())?;
+        self.execute_impl(into, scratch, |dst| dst.copy_from_slice(input))
     }
 
     fn synchrosqueeze(
@@ -341,76 +385,97 @@ where
             ));
         }
         cwt_frame.validate()?;
+        if options.num_freq_bins == 0 {
+            return Err(ScaletError::InvalidFrame(
+                "The number of frequency bins must be at least 1".to_string(),
+            ));
+        }
         if into.height != options.num_freq_bins || into.width != self.execution_length {
             return Err(ScaletError::InvalidFrame(
                 format_args!(
-                    "Frame height should be {} and width {} but it was {}x{}",
-                    options.num_freq_bins, self.execution_length, into.width, into.height
+                    "Frame width should be {} and height {} but it was {}x{}",
+                    self.execution_length, options.num_freq_bins, into.width, into.height
                 )
                 .to_string(),
             ));
         }
         into.validate()?;
+        Self::check_sample_rate(options.sample_rate)?;
         let n = self.execution_length;
-        let scales = self.view_scales();
-        if scales.len() != cwt_frame.height {
+        if self.scales.len() != cwt_frame.height {
             return Err(ScaletError::InvalidFrame(
                 format_args!(
                     "CWT frame height is expected to be {} but it was {}",
-                    scales.len(),
+                    self.scales.len(),
                     cwt_frame.height
                 )
                 .to_string(),
             ));
         }
-        let ns = scales.len();
 
         let data = cwt_frame.data.as_ref();
+        let sst_data = into.data.borrow_mut();
+        sst_data.fill(Complex::zero());
 
-        let dt: T = 1.0f64.as_() / options.sample_rate;
+        let (f_min, f_max) = self.frequency_range(options.sample_rate);
+        let last_bin = options.num_freq_bins - 1;
+        let log_span = (f_max / f_min).ln();
+        // Bins are spaced evenly in log-frequency from `f_max` (bin 0) down to `f_min`.
+        let bins_per_log: T = if last_bin > 0 && log_span > T::zero() {
+            last_bin.as_() / log_span
+        } else {
+            T::zero()
+        };
+        // A phase advance per sample, in radians, to a frequency.
+        let radians_to_frequency = options.sample_rate / T::TWO_PI;
 
-        let center_freq = self.wavelet.center_frequency();
-        let f_min: T = center_freq / (scales[ns - 1] / options.sample_rate);
-        let f_max: T = center_freq / (scales[0] / options.sample_rate);
-
-        let log_ratio = (f_max / f_min).ln() / (options.num_freq_bins - 1).as_();
-        let const_weight: T = (2.0f64.ln() / options.nv as f64).as_();
-
-        for row in data.chunks_exact(cwt_frame.width) {
+        for (row, &weight) in data.chunks_exact(n).zip(self.weights.iter()) {
+            // Phase advance from the previous sample to the current one, when it is already known.
+            let mut known_advance: Option<T> = None;
             for (b, &w_ab) in row.iter().enumerate() {
-                let norm_sqr = fmla(w_ab.re, w_ab.re, w_ab.im * w_ab.im);
-                let magnitude = norm_sqr.sqrt();
+                let backward_known = known_advance.take();
 
-                if magnitude < options.threshold {
+                let magnitude = fmla(w_ab.re, w_ab.re, w_ab.im * w_ab.im).sqrt();
+                // Written so that NaN is skipped too.
+                let significant = magnitude >= options.threshold && magnitude > T::zero();
+                if !significant {
                     continue;
                 }
 
-                let (w_prev, w_next, divisor) = match b {
-                    0 => (row[b], row[b + 1], dt),
-                    b if b == n - 1 => (row[b - 1], row[b], dt),
-                    _ => (row[b - 1], row[b + 1], 2.0f64.as_() * dt),
-                };
+                // Instantaneous frequency from the phase advance to both neighbors. Unlike a
+                // finite difference of the coefficients, it is exact for a steady tone at any
+                // frequency below Nyquist.
+                let mut advance = T::zero();
+                let mut steps = T::zero();
+                if b > 0 {
+                    advance += backward_known.unwrap_or_else(|| phase_advance(w_ab, row[b - 1]));
+                    steps += T::one();
+                }
+                if b + 1 < n {
+                    let forward = phase_advance(row[b + 1], w_ab);
+                    known_advance = Some(forward);
+                    advance += forward;
+                    steps += T::one();
+                }
+                if steps == T::zero() {
+                    // A single sample has no phase derivative.
+                    continue;
+                }
+                let frequency = (advance / steps).abs() * radians_to_frequency;
 
-                let dw_db = (w_next - w_prev) / divisor;
-
-                let conj_w = w_ab.conj();
-                let product = conj_w * dw_db;
-                let omega_hz: T = (product.im / (T::TWO_PI * norm_sqr)).abs();
-
-                if omega_hz < f_min || omega_hz > f_max {
-                    continue; // outside our frequency range
+                // Written so that NaN is skipped too.
+                let in_range = frequency >= f_min && frequency <= f_max;
+                if !in_range {
+                    continue;
                 }
 
-                let bin = (options.num_freq_bins - 1)
-                    - ((omega_hz / f_min).ln() / log_ratio)
-                        .round_to_usize()
-                        .clamp(0, options.num_freq_bins - 1);
+                let bin = ((f_max / frequency).ln() * bins_per_log)
+                    .round_to_usize()
+                    .min(last_bin);
 
-                let sst_data = into.data.borrow_mut();
-
-                // inside loop, replace da_weight with:
-                sst_data[bin * n + b].re = fmla(w_ab.re, const_weight, sst_data[bin * n + b].re);
-                sst_data[bin * n + b].im = fmla(w_ab.im, const_weight, sst_data[bin * n + b].im);
+                let cell = &mut sst_data[bin * n + b];
+                cell.re = fmla(w_ab.re, weight, cell.re);
+                cell.im = fmla(w_ab.im, weight, cell.im);
             }
         }
         Ok(())
@@ -426,5 +491,40 @@ where
 
     fn scratch_length(&self) -> usize {
         self.scratch_length
+    }
+
+    fn frequencies(&self, sample_rate: T) -> Result<Vec<T>, ScaletError> {
+        Self::check_sample_rate(sample_rate)?;
+        let mut frequencies = try_vec![T::zero(); self.scales.len()];
+        for (dst, &scale) in frequencies.iter_mut().zip(self.scales.iter()) {
+            *dst = self.scale_frequency(scale, sample_rate);
+        }
+        Ok(frequencies)
+    }
+
+    fn synchrosqueeze_frequencies(
+        &self,
+        sample_rate: T,
+        num_freq_bins: usize,
+    ) -> Result<Vec<T>, ScaletError> {
+        Self::check_sample_rate(sample_rate)?;
+        let mut frequencies = try_vec![T::zero(); num_freq_bins];
+        if num_freq_bins == 0 {
+            return Ok(frequencies);
+        }
+        let (f_min, f_max) = self.frequency_range(sample_rate);
+        let last_bin = num_freq_bins - 1;
+        let log_span = (f_max / f_min).ln();
+        for (bin, dst) in frequencies.iter_mut().enumerate() {
+            *dst = if last_bin == 0 {
+                f_max
+            } else if bin == last_bin {
+                f_min
+            } else {
+                let fraction: T = bin.as_() / last_bin.as_();
+                f_max * (-(log_span * fraction)).exp()
+            };
+        }
+        Ok(frequencies)
     }
 }

@@ -58,7 +58,10 @@ where
 
     // 1. Initialize an empty mutable vector to hold the scales.
     if mx_pow < mn_pow {
-        panic!("Something went wrong and impossible condition has occur");
+        return Err(ScaletError::Generic(format!(
+            "Invalid scale range: min {} max {} with {} voices per octave",
+            min_scale, max_scale, nv
+        )));
     }
     let mut base_scales = try_vec![T::zero(); (mx_pow - mn_pow) as usize];
 
@@ -79,29 +82,14 @@ where
     Ok(base_scales)
 }
 
+/// `count` scales evenly spaced from `min_scale` to `max_scale`, both included.
 pub(crate) fn linear_scales<T: CwtSample>(
     min_scale: T,
     max_scale: T,
-    nv: T,
+    count: usize,
 ) -> Result<Vec<T>, ScaletError>
 where
     usize: AsPrimitive<T>,
-    isize: AsPrimitive<T>,
 {
-    // 1. Calculate na (number of scales needed)
-    // na = int(ceil(nv * log2(max_scale / min_scale)))
-    let na: isize = (nv * (max_scale / min_scale).log2()).ceil().as_();
-
-    // 2. Calculate mn_pow and mx_pow (min and max exponents for the 2^ distribution)
-    // mn_pow = int(floor(nv * log2(min_scale)))
-    let mn_pow: isize = (nv * min_scale.log2()).floor().as_();
-
-    // mx_pow = mn_pow + na
-    let mx_pow = mn_pow + na;
-
-    // mx_pow = mn_pow + na
-    let min_scale = (mn_pow.as_() / nv).exp2();
-    let max_scale = (mx_pow.as_() / nv).exp2();
-    let na: usize = (max_scale / min_scale).ceil().as_();
-    linspace(min_scale, max_scale, na)
+    linspace(min_scale, max_scale, count)
 }

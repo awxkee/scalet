@@ -26,8 +26,65 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+//! Continuous wavelet transform (CWT) for `f32` and `f64` signals, computed with FFTs.
+//!
+//! A plan is created once for a signal length and then executed any number of times, from any
+//! number of threads:
+//!
+//! ```
+//! use scalet::{CwtOptions, Scalet};
+//!
+//! # fn main() -> Result<(), scalet::ScaletError> {
+//! let signal: Vec<f32> = (0..512).map(|i| (i as f32 * 0.2).sin()).collect();
+//! let cwt = Scalet::make_morlet_f32(signal.len(), CwtOptions::default())?;
+//! let result = cwt.execute(&signal)?;
+//! // One row per scale, one column per sample; rows go from the highest frequency down.
+//! assert_eq!(result.width, signal.len());
+//! assert_eq!(result.height, cwt.view_scales().len());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! When the band of interest is known, compute only that band, optionally with padding so that
+//! the two ends of the signal do not leak into each other:
+//!
+//! ```
+//! use scalet::{CwtPadding, CwtScalesOptions, MorletWavelet, Scalet};
+//! use std::sync::Arc;
+//!
+//! # fn main() -> Result<(), scalet::ScaletError> {
+//! let sample_rate = 30.0;
+//! let signal: Vec<f64> = (0..240).map(|i| (i as f64 * 0.25).sin()).collect();
+//! let wavelet = Arc::new(MorletWavelet::<f64>::default());
+//! // 0.5 to 4 Hz, 16 voices per octave.
+//! let scales = Scalet::band_scales_f64(wavelet.clone(), sample_rate, 0.5, 4.0, 16)?;
+//! let cwt = Scalet::make_cwt_with_scales_f64(
+//!     wavelet,
+//!     signal.len(),
+//!     &scales,
+//!     CwtScalesOptions {
+//!         padding: CwtPadding::Zero,
+//!         ..Default::default()
+//!     },
+//! )?;
+//! let frequencies = cwt.frequencies(sample_rate)?; // Hz, one per row
+//! let result = cwt.execute(&signal)?;
+//! assert_eq!(result.height, frequencies.len());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Conventions:
+//!
+//! - A scale is measured in samples; the row of scale `a` answers to the frequency
+//!   `w_peak * sample_rate / (2 pi a)`, where `w_peak` is where the spectrum of the wavelet peaks.
+//! - With L1 normalization (the default) a sinusoid of amplitude `A` gives
+//!   `|W| = A |psi^(w_peak)| / 2` in the row of its frequency, `0.9414 A` for the Morlet wavelet;
+//!   L2 multiplies the coefficients by `sqrt(a)`.
+//! - Without padding the transform is circular. A wavelet at scale `a` reaches about `3 a` samples.
+//! - A NaN or infinite sample makes the whole output non-finite; no error is returned for it.
 #![allow(clippy::excessive_precision)]
-#![deny(clippy::unwrap_used)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(
     all(feature = "fcma", target_arch = "aarch64"),
     feature(stdarch_neon_fcma)
@@ -53,20 +110,26 @@ mod sse;
 mod wasm;
 mod wavelets;
 
-use crate::factory::create_cwt;
-use crate::freqs::scale_to_frequencies_impl;
+use crate::factory::{create_cwt, create_cwt_with_scales};
+use crate::freqs::{band_scales_impl, frequencies_to_scales_impl, scale_to_frequencies_impl};
 pub use cwt_filter::CwtWavelet;
 pub use err::ScaletError;
 use num_complex::Complex;
 use std::sync::Arc;
 pub use wavelets::{CmhatWavelet, GaborWavelet, HhhatWavelet, MorletWavelet};
 
-/// Configuration options for the Continuous Wavelet Transform (CWT).
+/// Configuration options for the Continuous Wavelet Transform (CWT) with an automatic scale range.
 ///
 /// `CwtOptions` controls how scales are generated and how the resulting
 /// wavelet coefficients are normalized. These parameters affect the
 /// time–frequency resolution, redundancy, and amplitude interpretation
 /// of the transform.
+///
+/// The automatic range depends on the wavelet only, not on the signal length: it is the range that
+/// suits a 4096-sample signal. The smallest scales peak above the Nyquist frequency, and for a
+/// short signal the largest scales peak below its first frequency bin. When the band of interest
+/// is known, [`Scalet::band_scales_f32`] with [`Scalet::make_cwt_with_scales_f32`] (or their `f64`
+/// versions) compute only the rows that are needed.
 #[derive(Debug, Copy, Clone, Hash, Ord, PartialOrd, Eq, PartialEq)]
 pub struct CwtOptions {
     /// Scale generation strategy.
@@ -74,7 +137,7 @@ pub struct CwtOptions {
     /// Determines how scales are distributed (e.g. logarithmic or linear)
     /// and how `nv` is interpreted.
     pub scale_type: ScaleType,
-    /// Number of voices per octave **or** total number of scales.
+    /// Number of voices per octave **or** total number of scales. Must be at least 1.
     ///
     /// The exact meaning depends on `scale_type`:
     /// - For logarithmic scales, `nv` specifies the number of voices per octave.
@@ -83,13 +146,21 @@ pub struct CwtOptions {
     /// Larger values increase frequency resolution and redundancy at the
     /// cost of higher computational complexity.
     pub nv: usize,
-    /// Whether to L1-normalize the CWT, which yields a more representative
-    /// distribution of energies and component amplitudes than L2.
-    /// If false (default true), uses L2 norm.
+    /// Normalization of the coefficients, `true` (L1) by default.
+    ///
+    /// - L1 (`true`): `W(a, b) = (1 / a) sum x[n] conj(psi((n - b) / a))`. A sinusoid of amplitude
+    ///   `A` gives `|W| = A |psi^(w_peak)| / 2` at the scale that matches its frequency, whatever
+    ///   the scale; for the Morlet wavelet that is `0.9414 A`.
+    /// - L2 (`false`): the L1 coefficients multiplied by `sqrt(a)`, so that every scaled wavelet
+    ///   has the same energy.
     pub l1_norm: bool,
-    /// Whether to cache wavelet as well, or only FFTs.
-    /// Depending on your data this may require notable amount on memory.
-    /// Roughly `size_of<data_type>*(~300)*data_length*2` is required.
+    /// Whether to compute the wavelet spectra once, when the plan is created (`false` by default).
+    ///
+    /// A cached plan executes several times faster, because evaluating the wavelet costs more than
+    /// the FFT of a row. The cache holds `length * number of scales` values: real numbers
+    /// (`size_of::<T>()` each) for wavelets that report [`CwtWavelet::is_real`], which all built-in
+    /// wavelets do except a Gabor wavelet with a time shift, and complex numbers otherwise.
+    /// A 65536-sample `f64` plan with 300 scales takes about 160 MB.
     pub full_cache: bool,
 }
 
@@ -104,10 +175,63 @@ impl Default for CwtOptions {
     }
 }
 
+/// How the signal is extended before the transform.
+///
+/// The transform is computed with FFTs and is therefore circular: without padding, a wavelet that
+/// reaches past one end of the signal picks up the other end. The wavelet at scale `a` has an
+/// envelope with a standard deviation of about `a` samples (exactly `a` for the Morlet wavelet), so
+/// roughly `3 a` samples at each end are affected.
+#[derive(Debug, Copy, Clone, Hash, Ord, PartialOrd, Eq, PartialEq, Default)]
+pub enum CwtPadding {
+    /// No padding: the signal is treated as periodic.
+    #[default]
+    None,
+    /// The signal is extended with zeros to twice its length, half a length on each side.
+    /// Coefficients near the ends decay, they are not contaminated by the opposite end.
+    Zero,
+    /// The signal is extended by its mirror image to twice its length, half a length on each
+    /// side, with the edge sample repeated. The extended signal has no jump anywhere.
+    Reflect,
+}
+
+/// Configuration of a transform with caller-provided scales, see
+/// [`Scalet::make_cwt_with_scales_f32`].
+#[derive(Debug, Copy, Clone, Hash, Ord, PartialOrd, Eq, PartialEq)]
+pub struct CwtScalesOptions {
+    /// Normalization of the coefficients, see [`CwtOptions::l1_norm`]. `true` by default.
+    pub l1_norm: bool,
+    /// Whether to compute the wavelet spectra once, when the plan is created, see
+    /// [`CwtOptions::full_cache`]. `true` by default.
+    pub full_cache: bool,
+    /// How the signal is extended before the transform. [`CwtPadding::None`] by default.
+    ///
+    /// A padded plan transforms twice the signal length per scale and costs about twice as much;
+    /// the output keeps the length of the signal.
+    pub padding: CwtPadding,
+}
+
+impl Default for CwtScalesOptions {
+    fn default() -> Self {
+        Self {
+            l1_norm: true,
+            full_cache: true,
+            padding: CwtPadding::None,
+        }
+    }
+}
+
+/// Parameters of [`CwtExecutor::synchrosqueeze`].
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct SynchrosqueezeOptions<T> {
+    /// Sample rate of the signal; the output bins are frequencies in the same unit.
     pub sample_rate: T,
+    /// Number of output frequency bins, at least 1.
     pub num_freq_bins: usize,
+    /// Coefficients with a magnitude below this value are ignored. The magnitude is that of the
+    /// coefficients as the plan normalizes them (L1 or L2).
     pub threshold: T,
+    /// Not used: the weight of each scale is derived from the scales of the plan.
+    /// Kept so that existing code keeps compiling.
     pub nv: usize,
 }
 
@@ -128,7 +252,9 @@ where
     fn execute(&self, input: &[T]) -> Result<ScaletFrameMut<'_, Complex<T>>, ScaletError>;
     /// Executes the Continuous Wavelet Transform using caller-provided buffers.
     ///
-    /// This method avoids internal allocations and allows the caller
+    /// This method performs no allocation (with the built-in wavelets; a custom wavelet in a plan
+    /// without a cache allocates unless it implements
+    /// [`CwtWavelet::make_scaled_wavelet_into`]) and allows the caller
     /// to reuse memory for performance-sensitive workloads.
     ///
     /// # Parameters
@@ -179,18 +305,66 @@ where
         scratch: &mut [Complex<T>],
     ) -> Result<(), ScaletError>;
 
+    /// Synchrosqueezes a transform computed by this executor: every coefficient is moved to the
+    /// bin of its instantaneous frequency, which sharpens the picture along the frequency axis.
+    ///
+    /// The instantaneous frequency is the phase advance per sample between a coefficient and its
+    /// neighbors in time; it is exact for a steady tone at any frequency below Nyquist.
+    /// Coefficients are summed with the weight `da / a` of their scale (and `a^(-1/2)` more for
+    /// L2-normalized plans), so the sum over all bins at one instant approximates
+    /// `integral W(a, b) da / a`, which is the analytic signal times a constant of the wavelet.
+    ///
+    /// The result has `options.num_freq_bins` rows and [`length`](Self::length) columns. Rows are
+    /// spaced evenly in log-frequency from the highest row frequency of the plan (row 0) down to
+    /// the lowest one; [`synchrosqueeze_frequencies`](Self::synchrosqueeze_frequencies) returns
+    /// them. Coefficients whose instantaneous frequency falls outside that range are dropped.
     fn synchrosqueeze(
         &self,
         cwt_frame: &ScaletFrame<'_, Complex<T>>,
         options: SynchrosqueezeOptions<T>,
     ) -> Result<ScaletFrameMut<'_, Complex<T>>, ScaletError>;
 
+    /// [`synchrosqueeze`](Self::synchrosqueeze) into a caller-provided frame of
+    /// `options.num_freq_bins` rows and [`length`](Self::length) columns.
+    /// The previous content of the frame is overwritten.
     fn synchrosqueeze_into(
         &self,
         cwt_frame: &ScaletFrame<'_, Complex<T>>,
         into: &mut ScaletFrameMut<'_, Complex<T>>,
         options: SynchrosqueezeOptions<T>,
     ) -> Result<(), ScaletError>;
+
+    /// Center frequency of each row of [`synchrosqueeze`](Self::synchrosqueeze) for the given
+    /// sample rate and number of bins, highest first.
+    ///
+    /// Executors created by [`Scalet`] implement it; the provided implementation, which exists so
+    /// that adding this method did not break other implementors of the trait, returns an error.
+    fn synchrosqueeze_frequencies(
+        &self,
+        sample_rate: T,
+        num_freq_bins: usize,
+    ) -> Result<Vec<T>, ScaletError> {
+        let _ = (sample_rate, num_freq_bins);
+        Err(ScaletError::Generic(
+            "This executor does not report synchrosqueezing frequencies".to_string(),
+        ))
+    }
+
+    /// Frequency of each row of the transform for the given sample rate, in the order of
+    /// [`view_scales`](Self::view_scales): `w_peak * sample_rate / (2 pi * scale)`, where `w_peak`
+    /// is where the spectrum of the wavelet peaks.
+    ///
+    /// A sinusoid of that frequency gives the largest coefficients in that row. Values above
+    /// `sample_rate / 2` mean that the wavelet of the row peaks beyond the Nyquist frequency.
+    ///
+    /// Executors created by [`Scalet`] implement it; the provided implementation, which exists so
+    /// that adding this method did not break other implementors of the trait, returns an error.
+    fn frequencies(&self, sample_rate: T) -> Result<Vec<T>, ScaletError> {
+        let _ = sample_rate;
+        Err(ScaletError::Generic(
+            "This executor does not report row frequencies".to_string(),
+        ))
+    }
 
     /// Returns the expected length of the input signal this executor was built for.
     ///
@@ -200,7 +374,8 @@ where
     /// Provides a zero-copy view of the scale values used for this CWT instance.
     ///
     /// These values represent the dilation parameter 'a' for each step in the transform,
-    /// and they are inversely proportional to the pseudo-frequency.
+    /// and they are inversely proportional to the pseudo-frequency. A scale is measured in
+    /// samples: the wavelet at scale `a` is the mother wavelet stretched `a` times.
     ///
     /// # Returns
     ///
@@ -210,7 +385,8 @@ where
     ///
     /// The caller must allocate a scratch slice of at least this size
     /// before invoking `execute_with_scratch` or
-    /// `execute_complex_with_scratch`.
+    /// `execute_complex_with_scratch`. Besides the FFT scratch it holds the signal spectrum
+    /// and, depending on the plan, one padded row and one wavelet.
     fn scratch_length(&self) -> usize;
 }
 
@@ -311,13 +487,129 @@ impl Scalet {
         create_cwt(wavelet, length, options.scale_type, options)
     }
 
-    /// Converts wavelet scales to corresponding frequencies (f32 version).
+    /// Creates a CWT executor for **single-precision (`f32`)** that computes exactly the given
+    /// scales, in the given order.
+    ///
+    /// Scales are measured in samples and must be positive and finite.
+    /// [`Scalet::band_scales_f32`] and [`Scalet::frequencies_to_scales_f32`] produce them from
+    /// frequencies. Computing only the rows that are needed is the largest saving available: the
+    /// cost of a transform is proportional to the number of scales.
     ///
     /// # Arguments
     ///
-    /// * `wavelet` - An `Arc` to a type implementing `CwtWavelet<f32>`, used to determine the wavelet's center frequency.
+    /// * `wavelet` – A reference-counted, thread-safe wavelet implementing `CwtWavelet<f32>`.
+    /// * `length` – The expected length of the signal the executor will process.
+    /// * `scales` – The scales to compute, one output row each.
+    /// * `options` – Normalization, caching and padding.
+    pub fn make_cwt_with_scales_f32(
+        wavelet: Arc<dyn CwtWavelet<f32> + Send + Sync>,
+        length: usize,
+        scales: &[f32],
+        options: CwtScalesOptions,
+    ) -> Result<Arc<dyn CwtExecutor<f32> + Send + Sync>, ScaletError> {
+        create_cwt_with_scales(
+            wavelet,
+            length,
+            scales,
+            options.l1_norm,
+            options.full_cache,
+            options.padding,
+        )
+    }
+
+    /// Creates a CWT executor for **double-precision (`f64`)** that computes exactly the given
+    /// scales, in the given order. See [`Scalet::make_cwt_with_scales_f32`].
+    pub fn make_cwt_with_scales_f64(
+        wavelet: Arc<dyn CwtWavelet<f64> + Send + Sync>,
+        length: usize,
+        scales: &[f64],
+        options: CwtScalesOptions,
+    ) -> Result<Arc<dyn CwtExecutor<f64> + Send + Sync>, ScaletError> {
+        create_cwt_with_scales(
+            wavelet,
+            length,
+            scales,
+            options.l1_norm,
+            options.full_cache,
+            options.padding,
+        )
+    }
+
+    /// Log-spaced scales with `nv` voices per octave that cover the band from `min_frequency` to
+    /// `max_frequency` (f32 version).
+    ///
+    /// The first scale is the one of `max_frequency`, and each next scale is `2^(1 / nv)` times
+    /// larger, down to the first row at or just below `min_frequency` (a row that would start
+    /// less than a ten-thousandth of a voice inside the band is not added). Frequencies are in the
+    /// unit of `sampling_frequency`, and `max_frequency` must not exceed half of it.
+    pub fn band_scales_f32(
+        wavelet: Arc<dyn CwtWavelet<f32> + Send + Sync>,
+        sampling_frequency: f32,
+        min_frequency: f32,
+        max_frequency: f32,
+        nv: usize,
+    ) -> Result<Vec<f32>, ScaletError> {
+        band_scales_impl(
+            wavelet,
+            sampling_frequency,
+            min_frequency,
+            max_frequency,
+            nv,
+        )
+    }
+
+    /// Log-spaced scales with `nv` voices per octave that cover the band from `min_frequency` to
+    /// `max_frequency` (f64 version). See [`Scalet::band_scales_f32`].
+    pub fn band_scales_f64(
+        wavelet: Arc<dyn CwtWavelet<f64> + Send + Sync>,
+        sampling_frequency: f64,
+        min_frequency: f64,
+        max_frequency: f64,
+        nv: usize,
+    ) -> Result<Vec<f64>, ScaletError> {
+        band_scales_impl(
+            wavelet,
+            sampling_frequency,
+            min_frequency,
+            max_frequency,
+            nv,
+        )
+    }
+
+    /// Converts frequencies to the wavelet scales whose spectral peak is at those frequencies
+    /// (f32 version): `scale = w_peak * sampling_frequency / (2 pi * frequency)`.
+    ///
+    /// The inverse of [`Scalet::scales_to_frequencies_f32`].
+    pub fn frequencies_to_scales_f32(
+        wavelet: Arc<dyn CwtWavelet<f32> + Send + Sync>,
+        frequencies: &[f32],
+        sampling_frequency: f32,
+    ) -> Result<Vec<f32>, ScaletError> {
+        frequencies_to_scales_impl(wavelet, frequencies, sampling_frequency)
+    }
+
+    /// Converts frequencies to wavelet scales (f64 version).
+    /// See [`Scalet::frequencies_to_scales_f32`].
+    pub fn frequencies_to_scales_f64(
+        wavelet: Arc<dyn CwtWavelet<f64> + Send + Sync>,
+        frequencies: &[f64],
+        sampling_frequency: f64,
+    ) -> Result<Vec<f64>, ScaletError> {
+        frequencies_to_scales_impl(wavelet, frequencies, sampling_frequency)
+    }
+
+    /// Converts wavelet scales to corresponding frequencies (f32 version).
+    ///
+    /// The frequency of a scale is where the spectrum of the scaled wavelet peaks:
+    /// `w_peak * sampling_frequency / (2 pi * scale)`. It does not depend on the signal length.
+    /// [`CwtExecutor::frequencies`] returns the same values for the scales of a plan.
+    ///
+    /// # Arguments
+    ///
+    /// * `wavelet` - An `Arc` to a type implementing `CwtWavelet<f32>`; its spectral peak is located numerically.
     /// * `scales` - Slice of wavelet scales. Smaller scales correspond to higher frequencies.
-    /// * `filter_length` - Length of the wavelet filter used in the CWT computation.
+    /// * `filter_length` - Not used. Earlier versions rounded every frequency to a bin of an FFT
+    ///   of this length.
     /// * `sampling_frequency` - Sampling frequency of the original signal.
     ///
     /// # Returns
@@ -336,7 +628,8 @@ impl Scalet {
         filter_length: usize,
         sampling_frequency: f32,
     ) -> Result<Vec<f32>, ScaletError> {
-        scale_to_frequencies_impl(wavelet, scales, sampling_frequency, filter_length)
+        let _ = filter_length;
+        scale_to_frequencies_impl(wavelet, scales, sampling_frequency)
     }
 
     /// Converts wavelet scales to corresponding frequencies (f64 version).
@@ -348,7 +641,8 @@ impl Scalet {
         filter_length: usize,
         sampling_frequency: f64,
     ) -> Result<Vec<f64>, ScaletError> {
-        scale_to_frequencies_impl(wavelet, scales, sampling_frequency, filter_length)
+        let _ = filter_length;
+        scale_to_frequencies_impl(wavelet, scales, sampling_frequency)
     }
 }
 
@@ -364,7 +658,8 @@ pub enum ScaleType {
     Log,
     /// **Linear spacing (Uniform):** Scales are spaced with a constant step size.
     /// This is typically used for narrowband analysis where a uniform resolution in the
-    /// scale parameter is desired. The `nv` parameter represents the **total number of scales**.
+    /// scale parameter is desired. The `nv` parameter represents the **total number of scales**,
+    /// evenly spaced from the smallest to the largest automatic scale, both included.
     Linear,
 }
 
@@ -423,13 +718,18 @@ where
         }
     }
 
+    /// Turns the frame into a read-only one without copying its data.
     pub fn into_ref(self) -> ScaletFrame<'a, T>
     where
         T: Clone,
         <[T] as ToOwned>::Owned: From<Vec<T>>,
     {
+        let data = match self.data {
+            BufferStoreMut::Owned(owned) => std::borrow::Cow::Owned(owned),
+            BufferStoreMut::Borrowed(borrowed) => std::borrow::Cow::Borrowed(&*borrowed),
+        };
         ScaletFrame {
-            data: std::borrow::Cow::Owned(self.data.borrow().to_vec()),
+            data,
             width: self.width,
             height: self.height,
         }

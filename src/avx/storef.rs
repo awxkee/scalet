@@ -82,8 +82,9 @@ impl AvxStoreF {
         // Swap real/imag of b for cross terms
         let bswap = _mm256_shuffle_ps::<0b10110001>(other.v, other.v); // [im, re, im, re, ...]
 
-        // re = ar*br - ai*bi
-        // im = ar*bi + ai*br
+        // a * conj(b):
+        // re = ar*br + ai*bi
+        // im = ai*br - ar*bi
         Self::raw(_mm256_fmsubadd_ps(ai, bswap, _mm256_mul_ps(ar, other.v)))
     }
 
