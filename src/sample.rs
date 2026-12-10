@@ -30,8 +30,8 @@ use crate::ScaletError;
 use crate::complex_arith::SpectrumArithmeticFactory;
 use num_traits::{AsPrimitive, MulAdd, Num, Zero};
 use pxfm::{
-    f_exp, f_exp2, f_exp2f, f_expf, f_log, f_log2, f_log2f, f_logf, f_pow, f_powf, f_rsqrt,
-    f_rsqrtf, f_sincos, f_sincosf,
+    f_atan2, f_atan2f, f_exp, f_exp2, f_exp2f, f_expf, f_log, f_log2, f_log2f, f_logf, f_pow,
+    f_powf, f_rsqrt, f_rsqrtf, f_sincos, f_sincosf,
 };
 use std::fmt::{Debug, Display};
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
@@ -84,6 +84,8 @@ pub trait CwtSample:
     fn sincos(self) -> (Self, Self);
     fn round_to_usize(self) -> usize;
     fn ln(self) -> Self;
+    /// `atan2(self, x)`: the angle of the point `(x, self)`.
+    fn atan2(self, x: Self) -> Self;
     const NEG_INFINITY: Self;
     const INFINITY: Self;
     const PI: Self;
@@ -173,6 +175,11 @@ impl CwtSample for f32 {
     #[inline]
     fn ln(self) -> Self {
         f_logf(self)
+    }
+
+    #[inline]
+    fn atan2(self, x: Self) -> Self {
+        f_atan2f(self, x)
     }
 
     fn make_fft(
@@ -310,6 +317,11 @@ impl CwtSample for f64 {
     #[inline]
     fn ln(self) -> Self {
         f_log(self)
+    }
+
+    #[inline]
+    fn atan2(self, x: Self) -> Self {
+        f_atan2(self, x)
     }
 
     fn make_fft(

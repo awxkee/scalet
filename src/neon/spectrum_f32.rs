@@ -53,15 +53,25 @@ impl NeonSpectrumF32 {
             .zip(input.as_chunks::<8>().0.iter())
             .zip(other.as_chunks::<8>().0.iter())
         {
-            let vd0 = NeonStoreF::load(input);
-            let vd1 = NeonStoreF::load(&input[2..]);
-            let vd2 = NeonStoreF::load(&input[4..]);
-            let vd3 = NeonStoreF::load(&input[6..]);
+            let [dst0, dst1, dst2, dst3] = dst.as_chunks_mut::<2>().0 else {
+                unreachable!()
+            };
+            let [input0, input1, input2, input3] = input.as_chunks::<2>().0 else {
+                unreachable!()
+            };
+            let [other0, other1, other2, other3] = other.as_chunks::<2>().0 else {
+                unreachable!()
+            };
 
-            let mut vk0 = NeonStoreF::load(other);
-            let mut vk1 = NeonStoreF::load(&other[2..]);
-            let mut vk2 = NeonStoreF::load(&other[4..]);
-            let mut vk3 = NeonStoreF::load(&other[6..]);
+            let vd0 = NeonStoreF::load(input0);
+            let vd1 = NeonStoreF::load(input1);
+            let vd2 = NeonStoreF::load(input2);
+            let vd3 = NeonStoreF::load(input3);
+
+            let mut vk0 = NeonStoreF::load(other0);
+            let mut vk1 = NeonStoreF::load(other1);
+            let mut vk2 = NeonStoreF::load(other2);
+            let mut vk3 = NeonStoreF::load(other3);
 
             vk0 = vk0.xor(conj_factors);
             vk1 = vk1.xor(conj_factors);
@@ -73,10 +83,10 @@ impl NeonSpectrumF32 {
             let p2 = NeonStoreF::mul(NeonStoreF::mul_by_complex(vd2, vk2), v_norm_factor);
             let p3 = NeonStoreF::mul(NeonStoreF::mul_by_complex(vd3, vk3), v_norm_factor);
 
-            p0.write(dst);
-            p1.write(&mut dst[2..]);
-            p2.write(&mut dst[4..]);
-            p3.write(&mut dst[6..]);
+            p0.write(dst0);
+            p1.write(dst1);
+            p2.write(dst2);
+            p3.write(dst3);
         }
 
         let dst_rem = dst.as_chunks_mut::<8>().1;

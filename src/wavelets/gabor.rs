@@ -39,7 +39,7 @@ use std::cmp::Ordering;
 /// Fourier domain as:
 ///
 /// ```text
-/// ψ̂(k) = α · exp( -α · (k − μ)² ) · exp( −i · x₀ · (k − μ) )
+/// ψ̂(k) = α · exp( -α² · (k − μ)² ) · exp( −i · x₀ · (k − μ) )
 /// ```
 #[derive(Debug, Copy, Clone, Hash)]
 pub struct GaborWavelet<T> {
@@ -60,7 +60,7 @@ where
     /// Creates a frequency–domain Gabor wavelet
     ///
     /// ```text
-    /// ψ̂(k) = α · exp( -α · (k − μ)² ) · exp( −i · x₀ · (k − μ) )
+    /// ψ̂(k) = α · exp( -α² · (k − μ)² ) · exp( −i · x₀ · (k − μ) )
     /// ```
     ///
     /// - `alpha` — bandwidth / scale parameter (controls time–frequency spread)
@@ -72,6 +72,33 @@ where
             alpha,
             alpha_s2: alpha * alpha,
             mx0: -x0,
+        }
+    }
+
+    #[inline(always)]
+    fn has_no_shift(&self) -> bool {
+        self.mx0.partial_cmp(&T::zero()).unwrap_or(Ordering::Equal) == Ordering::Equal
+    }
+
+    #[inline(always)]
+    fn fill(&self, out: &mut [Complex<T>], omegas: impl Iterator<Item = T>) {
+        if self.has_no_shift() {
+            for (dst, w) in out.iter_mut().zip(omegas) {
+                let dwmu = w - self.mu;
+                let z0 = (-dwmu * dwmu * self.alpha_s2).exp();
+
+                *dst = Complex::new(self.alpha * z0, T::zero());
+            }
+        } else {
+            for (dst, w) in out.iter_mut().zip(omegas) {
+                let dwmu = w - self.mu;
+                let z0 = (-dwmu * dwmu * self.alpha_s2).exp();
+
+                let ubd = (self.mx0 * dwmu).sincos();
+
+                let z1 = Complex::new(ubd.1, ubd.0);
+                *dst = z1 * self.alpha * z0;
+            }
         }
     }
 }
@@ -92,30 +119,28 @@ where
 {
     fn make_wavelet(&self, omegas: &[T]) -> Result<Vec<Complex<T>>, ScaletError> {
         let mut out = try_vec![Complex::<T>::zero(); omegas.len()];
-
-        if self.mx0.partial_cmp(&T::zero()).unwrap_or(Ordering::Equal) == Ordering::Equal {
-            for (dst, &w) in out.iter_mut().zip(omegas.iter()) {
-                let dwmu = w - self.mu;
-                let z0 = (-dwmu * dwmu * self.alpha_s2).exp();
-
-                *dst = Complex::new(self.alpha * z0, T::zero());
-            }
-        } else {
-            for (dst, &w) in out.iter_mut().zip(omegas.iter()) {
-                let dwmu = w - self.mu;
-                let z0 = (-dwmu * dwmu * self.alpha_s2).exp();
-
-                let ubd = (self.mx0 * dwmu).sincos();
-
-                let z1 = Complex::new(ubd.1, ubd.0);
-                *dst = z1 * self.alpha * z0;
-            }
-        }
-
+        self.fill(&mut out, omegas.iter().copied());
         Ok(out)
     }
 
     fn center_frequency(&self) -> T {
         self.mu / T::TWO_PI
+    }
+
+    fn make_scaled_wavelet_into(
+        &self,
+        omegas: &[T],
+        scale: T,
+        out: &mut [Complex<T>],
+    ) -> Result<(), ScaletError> {
+        if omegas.len() != out.len() {
+            return Err(ScaletError::WaveletInvalidSize(out.len(), omegas.len()));
+        }
+        self.fill(out, omegas.iter().map(|&w| w * scale));
+        Ok(())
+    }
+
+    fn is_real(&self) -> bool {
+        self.has_no_shift()
     }
 }

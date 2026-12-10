@@ -249,15 +249,26 @@ with given (step_size, steps_per_search, step_start, step_limit)=({}, {}, {}, {}
     Ok((input_values[idx], output_values[idx]))
 }
 
-pub(crate) fn find_min_scale<T: CwtSample>(
-    wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
-    cutoff: T,
-) -> Result<T, ScaletError>
+/// Spectral peak of a wavelet, `max |psi^(omega)|` over `omega >= 0`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WaveletPeak<T> {
+    /// Peak position on the 1e-3 rad search grid. The automatic scale bounds are derived from it.
+    pub(crate) grid_omega: T,
+    /// Peak position refined below the grid step, rad. Used to convert scales to frequencies.
+    pub(crate) omega: T,
+    /// `|psi^|` at the peak.
+    pub(crate) value: T,
+}
+
+/// Locates the spectral peak of `wavelet` and checks that it can serve as a band-pass filter.
+pub(crate) fn find_peak<T: CwtSample>(
+    wavelet: &Arc<dyn CwtWavelet<T> + Send + Sync>,
+) -> Result<WaveletPeak<T>, ScaletError>
 where
     usize: AsPrimitive<T>,
     f64: AsPrimitive<T>,
 {
-    let (w_peak, peak) = find_maximum(
+    let (grid_omega, value) = find_maximum(
         wavelet.clone(),
         1e-3f64.as_(),
         10000,
@@ -265,6 +276,55 @@ where
         1000f64.as_(),
         -1f64.as_(),
     )?;
+    // Written so that NaN fails every test.
+    let usable = value > T::zero() && value < T::INFINITY && grid_omega > T::zero();
+    if !usable {
+        return Err(ScaletError::Generic(format!(
+            "The wavelet must have a positive, finite spectral peak at a positive frequency, \
+but |psi^| peaks with {} at omega = {}",
+            value, grid_omega
+        )));
+    }
+
+    // Vertex of the parabola through log |psi^| at three points around the grid maximum: exact for
+    // a Gaussian peak, and well conditioned in f32, which a search on the 1e-3 grid is not.
+    let h: T = 0.02f64.as_();
+    let probes = [grid_omega - h, grid_omega, grid_omega + h];
+    let values = wavelet.make_wavelet(&probes)?;
+    if values.len() != probes.len() {
+        return Err(ScaletError::WaveletInvalidSize(probes.len(), values.len()));
+    }
+    let magnitude = |i: usize| fmla(values[i].re, values[i].re, values[i].im * values[i].im).sqrt();
+    let (m0, m1, m2) = (magnitude(0), magnitude(1), magnitude(2));
+    let mut omega = grid_omega;
+    if m0 > T::zero() && m1 > T::zero() && m2 > T::zero() {
+        let (y0, y1, y2) = (m0.ln(), m1.ln(), m2.ln());
+        let curvature = y0 - (y1 + y1) + y2;
+        if curvature < T::zero() {
+            let offset = 0.5f64.as_() * (y0 - y2) / curvature * h;
+            if offset.abs() <= h {
+                omega = grid_omega + offset;
+            }
+        }
+    }
+
+    Ok(WaveletPeak {
+        grid_omega,
+        omega,
+        value,
+    })
+}
+
+pub(crate) fn find_min_scale<T: CwtSample>(
+    wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
+    wavelet_peak: &WaveletPeak<T>,
+    cutoff: T,
+) -> Result<T, ScaletError>
+where
+    usize: AsPrimitive<T>,
+    f64: AsPrimitive<T>,
+{
+    let (w_peak, peak) = (wavelet_peak.grid_omega, wavelet_peak.value);
     let (step_start, step_limit) = if cutoff > T::zero() {
         (w_peak, 10f64.as_() * w_peak)
     } else {
@@ -298,6 +358,7 @@ where
 
 pub(crate) fn find_max_scale<T: CwtSample>(
     wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
+    wavelet_peak: &WaveletPeak<T>,
     n: usize,
     min_cutoff: T,
     max_cutoff: T,
@@ -318,14 +379,7 @@ where
         )));
     }
 
-    let (w_peak, peak) = find_maximum(
-        wavelet.clone(),
-        1e-3f64.as_(),
-        10000,
-        T::zero(),
-        1000f64.as_(),
-        -1f64.as_(),
-    )?;
+    let (w_peak, peak) = (wavelet_peak.grid_omega, wavelet_peak.value);
 
     // we solve the inverse problem; instead of looking for spacing of xi
     // that'd land symmetrically about psih's peak, we pick such points
@@ -355,6 +409,12 @@ where
     // consider every point on wavelet(w_ltp) (except peak) as candidate cutoff
     // point, and pick the earliest one that yields integer number of increments
     // from left point of symmetry to origin
+    if w_ltp.len() < 2 {
+        return Err(ScaletError::Generic(
+            "Failed to find the largest scale: the wavelet has no rising edge between its cutoff and its peak"
+                .to_string(),
+        ));
+    }
     let all_but_last = &w_ltp[..w_ltp.len() - 1];
     let div_size = all_but_last
         .iter()
@@ -390,15 +450,17 @@ pub(crate) struct MinMaxScale<T> {
 
 pub(crate) fn find_min_max_scales<T: CwtSample>(
     wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
+    wavelet_peak: &WaveletPeak<T>,
     cutoff: T,
 ) -> Result<MinMaxScale<T>, ScaletError>
 where
     usize: AsPrimitive<T>,
     f64: AsPrimitive<T>,
 {
-    let min_scale = find_min_scale(wavelet.clone(), cutoff)?;
+    let min_scale = find_min_scale(wavelet.clone(), wavelet_peak, cutoff)?;
+    // The automatic range is the one of a 4096-sample transform whatever the signal length.
     const M: usize = 4096;
-    let max_scale = find_max_scale(wavelet.clone(), M, 0.6f64.as_(), 0.8f64.as_())?;
+    let max_scale = find_max_scale(wavelet.clone(), wavelet_peak, M, 0.6f64.as_(), 0.8f64.as_())?;
     Ok(MinMaxScale {
         min: min_scale,
         max: max_scale,

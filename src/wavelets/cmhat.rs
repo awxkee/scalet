@@ -45,6 +45,8 @@ pub struct CmhatWavelet<T> {
     mu: T,
     q0: T,
     q1: T,
+    /// Distance from `mu` to the spectral peak, `sqrt(2) / s`.
+    peak_offset: T,
 }
 
 impl<T: CwtSample> CmhatWavelet<T>
@@ -60,7 +62,14 @@ where
         let c0 = (5f64 / 2f64).as_();
         let q0 = s.pow(c0);
         let q1 = -s * s;
-        Self { mu, q0, q1 }
+        let two: T = 2f64.as_();
+        let peak_offset = two.sqrt() / s.abs();
+        Self {
+            mu,
+            q0,
+            q1,
+            peak_offset,
+        }
     }
 }
 
@@ -73,16 +82,15 @@ where
     }
 }
 
-impl<T: CwtSample> CwtWavelet<T> for CmhatWavelet<T>
+impl<T: CwtSample> CmhatWavelet<T>
 where
     f64: AsPrimitive<T>,
 {
-    fn make_wavelet(&self, omegas: &[T]) -> Result<Vec<Complex<T>>, ScaletError> {
-        let mut out = try_vec![Complex::<T>::zero(); omegas.len()];
-
+    #[inline(always)]
+    fn fill(&self, out: &mut [Complex<T>], omegas: impl Iterator<Item = T>) {
         let c1 = T::TWO_S2_OVER_3_PI_POWER_M0_25;
 
-        for (dst, &w) in out.iter_mut().zip(omegas.iter()) {
+        for (dst, w) in out.iter_mut().zip(omegas) {
             let dwmu = w - self.mu;
             let dw2 = dwmu * dwmu;
             let nullifier = if dwmu >= T::zero() {
@@ -93,11 +101,38 @@ where
             let a = c1 * (self.q0 * dw2 * (self.q1 * dw2 * 0.5f64.as_()).exp() * nullifier);
             *dst = Complex::new(a, T::zero());
         }
+    }
+}
 
+impl<T: CwtSample> CwtWavelet<T> for CmhatWavelet<T>
+where
+    f64: AsPrimitive<T>,
+{
+    fn make_wavelet(&self, omegas: &[T]) -> Result<Vec<Complex<T>>, ScaletError> {
+        let mut out = try_vec![Complex::<T>::zero(); omegas.len()];
+        self.fill(&mut out, omegas.iter().copied());
         Ok(out)
     }
 
+    /// The spectrum `(w - mu)^2 exp(-s^2 (w - mu)^2 / 2)` peaks at `w = mu + sqrt(2) / s`.
     fn center_frequency(&self) -> T {
-        self.mu / T::TWO_PI
+        (self.mu + self.peak_offset) / T::TWO_PI
+    }
+
+    fn make_scaled_wavelet_into(
+        &self,
+        omegas: &[T],
+        scale: T,
+        out: &mut [Complex<T>],
+    ) -> Result<(), ScaletError> {
+        if omegas.len() != out.len() {
+            return Err(ScaletError::WaveletInvalidSize(out.len(), omegas.len()));
+        }
+        self.fill(out, omegas.iter().map(|&w| w * scale));
+        Ok(())
+    }
+
+    fn is_real(&self) -> bool {
+        true
     }
 }

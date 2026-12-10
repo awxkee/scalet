@@ -40,6 +40,31 @@ pub(crate) fn c_mul_fast_conj<T: CwtSample>(a: Complex<T>, b: Complex<T>) -> Com
     Complex::new(re, im)
 }
 
+/// `dst = input * gain` with a real gain per element.
+///
+/// A plain loop: two multiplications per element, which the compiler vectorizes on every target.
+#[inline]
+pub(crate) fn mul_by_real<T: CwtSample>(dst: &mut [Complex<T>], input: &[Complex<T>], gains: &[T]) {
+    for ((v_dst, &signal), &gain) in dst.iter_mut().zip(input.iter()).zip(gains.iter()) {
+        *v_dst = Complex::new(signal.re * gain, signal.im * gain);
+    }
+}
+
+/// `dst = input * (other.re * normalize_value)`: [`mul_by_real`] for a wavelet that is real but
+/// stored as complex numbers. Rounds exactly as a table of `other.re * normalize_value` does.
+#[inline]
+pub(crate) fn mul_by_real_part_normalize<T: CwtSample>(
+    dst: &mut [Complex<T>],
+    input: &[Complex<T>],
+    other: &[Complex<T>],
+    normalize_value: T,
+) {
+    for ((v_dst, &signal), wavelet) in dst.iter_mut().zip(input.iter()).zip(other.iter()) {
+        let gain = wavelet.re * normalize_value;
+        *v_dst = Complex::new(signal.re * gain, signal.im * gain);
+    }
+}
+
 pub trait ComplexArithmetic<T> {
     // input * other.conj() * normalize_value
     fn mul_by_b_conj_normalize(
