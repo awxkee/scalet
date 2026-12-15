@@ -74,6 +74,9 @@
 //! # }
 //! ```
 //!
+//! The path a component traces through a transform, with its frequency, amplitude and phase at
+//! every sample, is found by a [`RidgeExtractor`]; it accepts any map with one row per frequency.
+//!
 //! Conventions:
 //!
 //! - A scale is measured in samples; the row of scale `a` answers to the frequency
@@ -101,6 +104,7 @@ mod freqs;
 mod mla;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 mod neon;
+mod ridge;
 mod sample;
 mod scale_bounds;
 mod scales;
@@ -112,9 +116,14 @@ mod wavelets;
 
 use crate::factory::{create_cwt, create_cwt_with_scales};
 use crate::freqs::{band_scales_impl, frequencies_to_scales_impl, scale_to_frequencies_impl};
+use crate::ridge::create_ridge_extractor;
 pub use cwt_filter::CwtWavelet;
 pub use err::ScaletError;
 use num_complex::Complex;
+pub use ridge::{
+    Ridge, RidgeDistance, RidgeExtractor, RidgeHarmonic, RidgeInput, RidgeMap, RidgeOptions,
+    RidgeReference, RidgeScratch,
+};
 use std::sync::Arc;
 pub use wavelets::{CmhatWavelet, GaborWavelet, HhhatWavelet, MorletWavelet};
 
@@ -643,6 +652,40 @@ impl Scalet {
     ) -> Result<Vec<f64>, ScaletError> {
         let _ = filter_length;
         scale_to_frequencies_impl(wavelet, scales, sampling_frequency)
+    }
+
+    /// Creates a ridge extractor for **single-precision (`f32`)** maps with one row per given
+    /// frequency. See [`RidgeExtractor`] for what it computes.
+    ///
+    /// # Arguments
+    ///
+    /// * `frequencies` – The frequency of each row of the maps that will be given to the
+    ///   extractor, in any unit. They must be finite and strictly increasing or strictly
+    ///   decreasing, and positive when distances are measured in octaves.
+    ///   [`CwtExecutor::frequencies`] returns them for a transform and
+    ///   [`CwtExecutor::synchrosqueeze_frequencies`] for a synchrosqueezed one.
+    /// * `options` – Jump penalty, number of ridges, harmonic template, band.
+    ///
+    /// # Errors
+    ///
+    /// [`ScaletError::ZeroBaseSized`] without frequencies, [`ScaletError::InvalidFrequencyAxis`]
+    /// for an unusable axis, [`ScaletError::ZeroRidges`] and
+    /// [`ScaletError::InvalidRidgeOption`] for options out of range, the latter also when no row
+    /// lies inside the band.
+    pub fn make_ridge_extractor_f32(
+        frequencies: &[f32],
+        options: RidgeOptions<f32>,
+    ) -> Result<Arc<dyn RidgeExtractor<f32> + Send + Sync>, ScaletError> {
+        create_ridge_extractor(frequencies, options)
+    }
+
+    /// Creates a ridge extractor for **double-precision (`f64`)** maps with one row per given
+    /// frequency. See [`Scalet::make_ridge_extractor_f32`].
+    pub fn make_ridge_extractor_f64(
+        frequencies: &[f64],
+        options: RidgeOptions<f64>,
+    ) -> Result<Arc<dyn RidgeExtractor<f64> + Send + Sync>, ScaletError> {
+        create_ridge_extractor(frequencies, options)
     }
 }
 
@@ -1488,6 +1531,81 @@ mod cwt_tests {
             let peak_freq = freqs[peak_idx];
             let ratio = (peak_freq - target_freq).abs() / target_freq;
             assert!(ratio < 0.25, "f64 peak at {peak_freq:.2} Hz, expected ~{target_freq} Hz");
+        }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Ridge extraction                                                     //
+    // ------------------------------------------------------------------ //
+
+    platform_test! {
+        fn test_ridge_of_a_tone_f32() {
+            let n = 512;
+            let sample_rate = 100.0f32;
+            let wavelet: Arc<dyn CwtWavelet<f32> + Send + Sync> =
+                Arc::new(MorletWavelet::default());
+            let scales =
+                Scalet::band_scales_f32(wavelet.clone(), sample_rate, 2.0, 20.0, 24).unwrap();
+            let cwt = Scalet::make_cwt_with_scales_f32(
+                wavelet,
+                n,
+                &scales,
+                CwtScalesOptions {
+                    padding: CwtPadding::Reflect,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let frame = cwt.execute(&sine_f32(8.0, sample_rate, n)).unwrap();
+            let extractor = Scalet::make_ridge_extractor_f32(
+                &cwt.frequencies(sample_rate).unwrap(),
+                RidgeOptions::default(),
+            )
+            .unwrap();
+            let ridges = extractor.extract(&RidgeInput::from_frame_mut(&frame)).unwrap();
+            assert_eq!(ridges.len(), 1);
+            assert_eq!(ridges[0].phase.len(), n);
+            for &frequency in ridges[0].frequency[n / 4..3 * n / 4].iter() {
+                assert!((frequency - 8.0).abs() < 0.02, "ridge at {frequency} Hz");
+            }
+        }
+    }
+
+    platform_test! {
+        fn test_ridge_of_an_energy_map_f64() {
+            // The middle row is the loudest in the first half, the top row in the second.
+            let frequencies = [4.0f64, 2.0, 1.0];
+            let width = 8;
+            let mut map = vec![0.01f64; 3 * width];
+            for t in 0..width {
+                map[if t < 4 { width + t } else { t }] = 1.0;
+            }
+            let extractor = Scalet::make_ridge_extractor_f64(
+                &frequencies,
+                RidgeOptions {
+                    jump_penalty: 1.0,
+                    max_jump: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ridges = extractor.extract(&RidgeInput::energy(&map, width, 3)).unwrap();
+            assert_eq!(ridges.len(), 1);
+            assert_eq!(ridges[0].rows, vec![1, 1, 1, 1, 0, 0, 0, 0]);
+            assert!(ridges[0].phase.is_empty());
+            // 8 cells at the peak, and one jump of one octave at 1 nat per octave.
+            let expected = 8.0 * (1.0f64 + 1e-12).ln() - 1.0;
+            assert!((ridges[0].score - expected).abs() < 1e-9);
+
+            let zeros = vec![0f64; 3 * width];
+            assert!(extractor.extract(&RidgeInput::energy(&zeros, width, 3)).unwrap().is_empty());
+            assert!(matches!(
+                Scalet::make_ridge_extractor_f64(
+                    &frequencies,
+                    RidgeOptions { num_ridges: 0, ..Default::default() },
+                ),
+                Err(ScaletError::ZeroRidges)
+            ));
         }
     }
 }

@@ -47,6 +47,28 @@ pub enum ScaletError {
         got: (usize, usize),
     },
     PointerOverlow,
+    /// A value of a time-frequency map that is NaN or infinite, or whose square is; or a value of
+    /// a penalty map that is NaN or minus infinity. `row` and `column` locate the first one.
+    NonFiniteValue {
+        row: usize,
+        column: usize,
+    },
+    /// A negative value in an energy or magnitude map. `row` and `column` locate the first one.
+    NegativeEnergy {
+        row: usize,
+        column: usize,
+    },
+    /// A ridge extractor was asked for zero ridges.
+    ZeroRidges,
+    /// The frequency axis of a ridge extractor is not usable: the frequency at `index` is not
+    /// finite, is not positive while distances are measured in octaves, or breaks the strictly
+    /// increasing or strictly decreasing order of the axis.
+    InvalidFrequencyAxis {
+        index: usize,
+    },
+    /// An option of a ridge extractor is out of range; the value names the field of
+    /// `RidgeOptions`.
+    InvalidRidgeOption(&'static str),
 }
 
 impl Display for ScaletError {
@@ -73,6 +95,19 @@ impl Display for ScaletError {
                 expected, got
             )),
             ScaletError::PointerOverlow => f.write_str("Pointer size overflow"),
+            ScaletError::NonFiniteValue { row, column } => f.write_fmt(format_args!(
+                "Value at row {row}, column {column} is not finite"
+            )),
+            ScaletError::NegativeEnergy { row, column } => f.write_fmt(format_args!(
+                "Energy at row {row}, column {column} is negative"
+            )),
+            ScaletError::ZeroRidges => f.write_str("The number of ridges must be at least 1"),
+            ScaletError::InvalidFrequencyAxis { index } => f.write_fmt(format_args!(
+                "Frequency at index {index} is not finite, not positive, or out of order"
+            )),
+            ScaletError::InvalidRidgeOption(name) => {
+                f.write_fmt(format_args!("Ridge option `{name}` is out of range"))
+            }
         }
     }
 }
