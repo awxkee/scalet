@@ -119,6 +119,15 @@ where
         (self.mu + self.peak_offset) / T::TWO_PI
     }
 
+    fn spectral_support(&self, max_omega: T) -> Option<(T, T)> {
+        // Preserve NaNs when the prefactor overflows before multiplication by zero.
+        let d = max_omega + self.mu.abs();
+        if self.q0 * (d * d) >= T::INFINITY {
+            return None;
+        }
+        Some((self.mu, self.mu + T::GAUSSIAN_RADIUS / (-self.q1).sqrt()))
+    }
+
     fn make_scaled_wavelet_into(
         &self,
         omegas: &[T],

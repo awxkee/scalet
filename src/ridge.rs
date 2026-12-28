@@ -32,7 +32,7 @@ use crate::sample::CwtSample;
 use crate::{ScaletFrame, ScaletFrameMut};
 use num_complex::Complex;
 use num_traits::AsPrimitive;
-use pxfm::f_log2;
+use pxfm::{f_log, f_log2};
 use std::sync::Arc;
 
 /// Unit in which a ridge extractor measures every distance along the frequency axis: the jump
@@ -655,7 +655,7 @@ where
         template_reach += AsPrimitive::<f64>::as_(harmonic.weight).abs();
     }
     // The log energy of a cell lies between `ln(floor)` and `-ln(floor) + ln(2)`.
-    let depth = 1.0 - AsPrimitive::<f64>::as_(options.energy_floor).ln();
+    let depth = 1.0 - f_log(AsPrimitive::<f64>::as_(options.energy_floor));
     let bounded = template_reach * depth < SCORE_LIMIT;
     if !bounded {
         return Err(ScaletError::InvalidRidgeOption("harmonics"));

@@ -52,11 +52,21 @@ pub trait CwtWavelet<T> {
     /// The executor does not rely on this value: it locates the peak of `make_wavelet` numerically.
     fn center_frequency(&self) -> T;
 
+    /// An optional interval of angular frequencies containing every nonzero value of the
+    /// wavelet spectrum for `|omega| <= max_omega` (scale already applied).
+    ///
+    /// Return `Some((lower, upper))` only if the spectrum is **exactly** zero outside
+    /// those bounds. Include even subnormal values. The executor may skip zero bins
+    /// and evaluate the remaining slices separately. The default evaluates every bin.
+    fn spectral_support(&self, _max_omega: T) -> Option<(T, T)> {
+        None
+    }
+
     /// Writes `psi^(omega * scale)` for every `omega` into `out`.
     ///
-    /// This is what the executor calls once per scale when the wavelets are not cached. The default
-    /// implementation goes through [`make_wavelet`](Self::make_wavelet) and allocates twice; implement
-    /// it to keep the transform allocation-free. It must produce exactly the values
+    /// The executor calls this for each retained frequency interval of a scale. The default
+    /// implementation calls [`make_wavelet`](Self::make_wavelet) and allocates twice. Implement
+    /// this to keep the transform allocation-free. It must produce exactly the values
     /// `make_wavelet` produces for the inputs `omega * scale`.
     fn make_scaled_wavelet_into(
         &self,

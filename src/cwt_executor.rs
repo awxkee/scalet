@@ -37,13 +37,39 @@ use crate::{
 };
 use num_complex::Complex;
 use num_traits::{AsPrimitive, Zero};
+use std::ops::Range;
 use std::sync::Arc;
 use zaft::FftExecutor;
 
-/// Wavelet spectra computed when the plan is created, one row of `fft_length` values per scale.
+/// FFT order puts the high positive and high negative frequencies next to each other.
+/// Store just the prefix and suffix on either side of the known zero interval.
+pub(crate) struct WaveletRow {
+    pub(crate) offset: usize,
+    pub(crate) zeros: Range<usize>,
+}
+
+impl WaveletRow {
+    /// Each retained interval of FFT bins and its corresponding interval in the cache.
+    #[inline]
+    pub(crate) fn bands(
+        &self,
+        length: usize,
+    ) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+        let mid = self.offset + self.zeros.start;
+        let end = mid + (length - self.zeros.end);
+        [
+            (0..self.zeros.start, self.offset..mid),
+            (self.zeros.end..length, mid..end),
+        ]
+        .into_iter()
+        .filter(|(bins, _)| !bins.is_empty())
+    }
+}
+
+/// Wavelet spectra packed in row order, omitting the known zero bins.
 pub(crate) enum WaveletCache<T> {
-    /// Nothing is cached: every execution evaluates the wavelet for every scale.
-    None,
+    /// Evaluate on demand using the angular frequencies of the FFT bins.
+    Uncached(Vec<T>),
     /// A real wavelet, already multiplied by the normalization factor of its row.
     Real(Vec<T>),
     /// A complex wavelet, not normalized.
@@ -58,8 +84,6 @@ pub(crate) struct CommonCwtExecutor<T> {
     pub(crate) scales: Vec<T>,
     /// Weight of each row in a sum over scales, see `factory::scale_weights`.
     pub(crate) weights: Vec<T>,
-    /// Angular frequencies of the FFT bins, `fft_length` of them.
-    pub(crate) psi: Vec<T>,
     /// Length of the signal and of each output row.
     pub(crate) execution_length: usize,
     /// Length of the transforms: `execution_length`, or twice that for a padded plan.
@@ -73,7 +97,11 @@ pub(crate) struct CommonCwtExecutor<T> {
     pub(crate) peak_omega: T,
     pub(crate) fft_scratch_length: usize,
     pub(crate) scratch_length: usize,
+    pub(crate) rows: Vec<WaveletRow>,
     pub(crate) cache: WaveletCache<T>,
+    /// Workers start on demand and live as long as this plan.
+    #[cfg(feature = "parallel")]
+    pub(crate) pool: Option<novtb::ThreadPool>,
 }
 
 impl<T: CwtSample> CommonCwtExecutor<T>
@@ -128,38 +156,43 @@ where
     fn fill_row(
         &self,
         row: usize,
-        scale: T,
         spectrum: &[Complex<T>],
         dst: &mut [Complex<T>],
         wavelet_buffer: &mut [Complex<T>],
     ) -> Result<(), ScaletError> {
-        let length = self.fft_length;
-        match &self.cache {
-            WaveletCache::Real(gains) => {
-                mul_by_real(dst, spectrum, &gains[row * length..(row + 1) * length]);
-            }
-            WaveletCache::Complex(wavelets) => {
-                self.complex_arithmetic.mul_by_b_conj_normalize(
-                    dst,
-                    spectrum,
-                    &wavelets[row * length..(row + 1) * length],
-                    norm_factor(self.l1_norm, length, scale),
-                );
-            }
-            WaveletCache::None => {
-                // Dilation: the wavelet at scale `a` is `psi^(a w)`.
-                self.wavelet
-                    .make_scaled_wavelet_into(&self.psi, scale, wavelet_buffer)?;
-                let norm = norm_factor(self.l1_norm, length, scale);
-                if self.real_wavelet {
-                    mul_by_real_part_normalize(dst, spectrum, wavelet_buffer, norm);
-                } else {
+        let scale = self.scales[row];
+        let layout = &self.rows[row];
+        // Multiplication by zero keeps NaNs and infinities from disappearing in skipped bins.
+        for (v, x) in dst[layout.zeros.clone()]
+            .iter_mut()
+            .zip(&spectrum[layout.zeros.clone()])
+        {
+            *v = Complex::new(x.re * T::zero(), x.im * T::zero());
+        }
+        for (band, cache) in layout.bands(self.fft_length) {
+            let dst = &mut dst[band.clone()];
+            let input = &spectrum[band.clone()];
+            match &self.cache {
+                WaveletCache::Real(gains) => mul_by_real(dst, input, &gains[cache]),
+                WaveletCache::Complex(wavelets) => {
                     self.complex_arithmetic.mul_by_b_conj_normalize(
                         dst,
-                        spectrum,
-                        wavelet_buffer,
-                        norm,
+                        input,
+                        &wavelets[cache],
+                        norm_factor(self.l1_norm, self.fft_length, scale),
                     );
+                }
+                WaveletCache::Uncached(psi) => {
+                    let wavelet = &mut wavelet_buffer[..band.len()];
+                    self.wavelet
+                        .make_scaled_wavelet_into(&psi[band], scale, wavelet)?;
+                    let norm = norm_factor(self.l1_norm, self.fft_length, scale);
+                    if self.real_wavelet {
+                        mul_by_real_part_normalize(dst, input, wavelet, norm);
+                    } else {
+                        self.complex_arithmetic
+                            .mul_by_b_conj_normalize(dst, input, wavelet, norm);
+                    }
                 }
             }
         }
@@ -175,7 +208,6 @@ where
         load: impl FnOnce(&mut [Complex<T>]),
     ) -> Result<(), ScaletError> {
         let n = self.execution_length;
-        let fft_length = self.fft_length;
 
         if scratch.len() < self.scratch_length {
             return Err(ScaletError::InvalidScratchSize(
@@ -204,44 +236,99 @@ where
         }
         into.validate()?;
 
-        let padded = self.is_padded();
-        let (spectrum, rest) = scratch.split_at_mut(fft_length);
-        let (row_buffer, rest) = rest.split_at_mut(if padded { fft_length } else { 0 });
-        let (wavelet_buffer, rest) =
-            rest.split_at_mut(if matches!(self.cache, WaveletCache::None) {
-                fft_length
-            } else {
-                0
-            });
-        let fft_scratch = &mut rest[..self.fft_scratch_length];
+        let (spectrum, work) = scratch.split_at_mut(self.fft_length);
+        self.forward(spectrum, work, load)?;
+        self.execute_rows(spectrum, 0, into.data.borrow_mut(), work)
+    }
 
-        // 1. Signal spectrum. The transform is the convolution of the signal with each scaled
-        // wavelet, computed as a product of spectra.
-        load(&mut spectrum[self.pad_left..self.pad_left + n]);
+    fn execute_owned(
+        &self,
+        load: impl FnOnce(&mut [Complex<T>]),
+    ) -> Result<ScaletFrameMut<'static, Complex<T>>, ScaletError> {
+        let mut frame = self.new_frame()?;
+        #[cfg(feature = "parallel")]
+        if let Some(pool) = &self.pool {
+            use novtb::{ParallelZonedIterator, TbSliceMut};
+
+            let work_len = (self.scratch_length - self.fft_length).max(1);
+            let total = work_len
+                .checked_mul(pool.thread_count())
+                .and_then(|len| len.checked_add(self.fft_length))
+                .ok_or(ScaletError::PointerOverlow)?;
+            let mut scratch = try_vec![Complex::zero(); total];
+            let (spectrum, work) = scratch.split_at_mut(self.fft_length);
+            self.forward(spectrum, work, load)?;
+
+            // Each participating thread takes one scratch slice when it starts. It can
+            // then take more rows without locking, even when some scales cost more.
+            let buffers = std::sync::Mutex::new(work.chunks_exact_mut(work_len));
+            let error = std::sync::OnceLock::new();
+            frame
+                .data
+                .borrow_mut()
+                .tb_par_chunks_exact_mut(self.execution_length)
+                .for_each_enumerated_with_context(
+                    pool,
+                    || {
+                        buffers
+                            .lock()
+                            .expect("scratch iterator poisoned")
+                            .next()
+                            .expect("one buffer per thread")
+                    },
+                    |row, scratch, out| {
+                        if error.get().is_none()
+                            && let Err(err) = self.execute_rows(spectrum, row, out, scratch)
+                        {
+                            let _ = error.set(err);
+                        }
+                    },
+                );
+            if let Some(err) = error.into_inner() {
+                return Err(err);
+            }
+            return Ok(frame);
+        }
+        let mut scratch = try_vec![Complex::zero(); self.scratch_length];
+        self.execute_impl(&mut frame, &mut scratch, load)?;
+        Ok(frame)
+    }
+
+    fn forward(
+        &self,
+        spectrum: &mut [Complex<T>],
+        work: &mut [Complex<T>],
+        load: impl FnOnce(&mut [Complex<T>]),
+    ) -> Result<(), ScaletError> {
+        load(&mut spectrum[self.pad_left..self.pad_left + self.execution_length]);
         self.apply_padding(spectrum);
         self.fft_forward
-            .execute_with_scratch(spectrum, fft_scratch)
-            .map_err(|x| ScaletError::FftError(x.to_string()))?;
+            .execute_with_scratch(spectrum, &mut work[..self.fft_scratch_length])
+            .map_err(|x| ScaletError::FftError(x.to_string()))
+    }
 
-        // 2. For each scale: multiply by the conjugate wavelet spectrum (normalization included)
-        // and go back to the time domain. The row is then W(a, b) for this scale.
-        for (row, (&scale, v_dst)) in self
-            .scales
-            .iter()
-            .zip(into.data.borrow_mut().chunks_exact_mut(n))
-            .enumerate()
-        {
+    fn execute_rows(
+        &self,
+        spectrum: &[Complex<T>],
+        start: usize,
+        output: &mut [Complex<T>],
+        scratch: &mut [Complex<T>],
+    ) -> Result<(), ScaletError> {
+        let n = self.execution_length;
+        let fft_length = self.fft_length;
+        let padded = self.is_padded();
+        let (row_buffer, rest) = scratch.split_at_mut(if padded { fft_length } else { 0 });
+        let (fft_scratch, wavelet_buffer) = rest.split_at_mut(self.fft_scratch_length);
+
+        // Each scale uses the same signal spectrum and one independent inverse FFT.
+        for (row, out) in (start..).zip(output.chunks_exact_mut(n)) {
+            let dst = if padded { &mut *row_buffer } else { &mut *out };
+            self.fill_row(row, spectrum, dst, wavelet_buffer)?;
+            self.fft_inverse
+                .execute_with_scratch(dst, fft_scratch)
+                .map_err(|x| ScaletError::FftError(x.to_string()))?;
             if padded {
-                self.fill_row(row, scale, spectrum, row_buffer, wavelet_buffer)?;
-                self.fft_inverse
-                    .execute_with_scratch(row_buffer, fft_scratch)
-                    .map_err(|x| ScaletError::FftError(x.to_string()))?;
-                v_dst.copy_from_slice(&row_buffer[self.pad_left..self.pad_left + n]);
-            } else {
-                self.fill_row(row, scale, spectrum, v_dst, wavelet_buffer)?;
-                self.fft_inverse
-                    .execute_with_scratch(v_dst, fft_scratch)
-                    .map_err(|x| ScaletError::FftError(x.to_string()))?;
+                out.copy_from_slice(&row_buffer[self.pad_left..self.pad_left + n]);
             }
         }
 
@@ -293,6 +380,12 @@ where
     }
 }
 
+fn load_real<T: CwtSample>(dst: &mut [Complex<T>], input: &[T]) {
+    for (dst, &src) in dst.iter_mut().zip(input) {
+        *dst = Complex::new(src, T::zero());
+    }
+}
+
 /// Phase advance from `from` to `to`, in `(-pi, pi]`.
 #[inline(always)]
 fn phase_advance<T: CwtSample>(to: Complex<T>, from: Complex<T>) -> T {
@@ -308,10 +401,7 @@ where
 {
     fn execute(&self, input: &[T]) -> Result<ScaletFrameMut<'_, Complex<T>>, ScaletError> {
         self.check_input_length(input.len())?;
-        let mut frame = self.new_frame()?;
-        let mut scratch = try_vec![Complex::zero(); self.scratch_length];
-        self.execute_with_scratch(input, &mut frame, &mut scratch)?;
-        Ok(frame)
+        self.execute_owned(|dst| load_real(dst, input))
     }
 
     fn execute_with_scratch(
@@ -321,11 +411,7 @@ where
         scratch: &mut [Complex<T>],
     ) -> Result<(), ScaletError> {
         self.check_input_length(input.len())?;
-        self.execute_impl(into_frame, scratch, |dst| {
-            for (dst, &src) in dst.iter_mut().zip(input.iter()) {
-                *dst = Complex::new(src, Zero::zero());
-            }
-        })
+        self.execute_impl(into_frame, scratch, |dst| load_real(dst, input))
     }
 
     fn execute_complex(
@@ -333,10 +419,7 @@ where
         input: &[Complex<T>],
     ) -> Result<ScaletFrameMut<'_, Complex<T>>, ScaletError> {
         self.check_input_length(input.len())?;
-        let mut frame = self.new_frame()?;
-        let mut scratch = try_vec![Complex::zero(); self.scratch_length];
-        self.execute_complex_with_scratch(input, &mut frame, &mut scratch)?;
-        Ok(frame)
+        self.execute_owned(|dst| dst.copy_from_slice(input))
     }
 
     fn execute_complex_with_scratch(
