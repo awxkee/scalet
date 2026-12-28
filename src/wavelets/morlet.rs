@@ -56,8 +56,6 @@ pub struct MorletWavelet<T> {
     mu: T,
     ks: T,
     c1: T,
-    /// `exp(-x)` is exactly zero for every `x` above this value.
-    underflow: T,
 }
 
 impl<T: CwtSample> MorletWavelet<T>
@@ -83,19 +81,7 @@ where
 
         let c1 = cs * T::TWO_SQRT_BY_PI_POWER_0_25;
 
-        // 128 for f32 (exp(-104) is already zero) and 768 for f64 (exp(-746) is).
-        let step: T = 64f64.as_();
-        let mut underflow = step;
-        while (-underflow).exp() > T::zero() {
-            underflow += step;
-        }
-
-        Self {
-            mu,
-            ks,
-            c1,
-            underflow,
-        }
+        Self { mu, ks, c1 }
     }
 
     fn validate(&self) -> Result<(), ScaletError> {
@@ -109,22 +95,24 @@ where
         }
     }
 
+    #[inline]
+    fn omit_correction(&self) -> bool {
+        // The correction falls below 1e-30 of the peak for mu above about 11.8.
+        self.ks.abs() < 1e-30f64.as_()
+    }
+
     #[inline(always)]
     fn fill(&self, out: &mut [Complex<T>], omegas: impl Iterator<Item = T>) {
         let c0 = -0.5f64.as_();
-        // `ks = -exp(-mu^2 / 2)` scales the zero-mean correction. Below 1e-30 of the peak (mu above
-        // about 11.8) the correction cannot change a result, so its exponential is skipped.
-        if self.ks.abs() < 1e-30f64.as_() {
-            let half: T = 0.5f64.as_();
+        if self.omit_correction() {
             for (dst, w) in out.iter_mut().zip(omegas) {
                 let dwmu = w - self.mu;
-                let exponent = half * dwmu * dwmu;
                 // Far from the peak the Gaussian underflows to exactly zero, which is most bins of
                 // a large scale; the result is the same without evaluating it.
-                let gaussian = if exponent > self.underflow {
+                let gaussian = if dwmu.abs() > T::GAUSSIAN_RADIUS {
                     T::zero()
                 } else {
-                    (-exponent).exp()
+                    (c0 * dwmu * dwmu).exp()
                 };
                 *dst = Complex::new(self.c1 * gaussian, T::zero());
             }
@@ -165,6 +153,17 @@ where
 
     fn center_frequency(&self) -> T {
         self.mu / T::TWO_PI
+    }
+
+    fn spectral_support(&self, _max_omega: T) -> Option<(T, T)> {
+        // The correction is centered on zero, the main Gaussian on mu.
+        let radius = T::GAUSSIAN_RADIUS;
+        let lower = if self.omit_correction() {
+            self.mu - radius
+        } else {
+            -radius
+        };
+        Some((lower, self.mu + radius))
     }
 
     fn make_scaled_wavelet_into(

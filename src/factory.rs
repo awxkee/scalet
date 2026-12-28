@@ -26,7 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::cwt_executor::{CommonCwtExecutor, WaveletCache};
+use crate::cwt_executor::{CommonCwtExecutor, WaveletCache, WaveletRow};
 use crate::err::try_vec;
 use crate::sample::CwtSample;
 use crate::scale_bounds::{WaveletPeak, find_min_max_scales, find_peak};
@@ -186,6 +186,50 @@ where
     )
 }
 
+/// Plan the same bands for cached and on-demand evaluation. Their combined length
+/// is bounded by the full table size checked in `build_executor`.
+fn plan_rows<T: CwtSample>(
+    wavelet: &dyn CwtWavelet<T>,
+    scales: &[T],
+    psi: &[T],
+) -> Result<(Vec<WaveletRow>, usize), ScaletError> {
+    let fft_length = psi.len();
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(scales.len())
+        .map_err(|_| ScaletError::Allocation(scales.len()))?;
+    let mut table_length = 0;
+    let (positive, negative) = psi.split_at(fft_length.div_ceil(2));
+    for &scale in scales {
+        let max_omega = psi[fft_length / 2].abs() * scale;
+        // Compare the scaled frequencies directly, with the same rounding as the
+        // wavelet. Each half of the FFT grid is sorted, including for odd lengths.
+        let zeros = match wavelet.spectral_support(max_omega) {
+            Some((lo, hi)) if lo <= hi => {
+                let start = positive.partition_point(|&w| w * scale <= hi);
+                let end = positive.len() + negative.partition_point(|&w| w * scale < lo);
+                start..end
+            }
+            _ => fft_length..fft_length,
+        };
+        let offset = table_length;
+        table_length += fft_length - zeros.len();
+        rows.push(WaveletRow { offset, zeros });
+    }
+    Ok((rows, table_length))
+}
+
+/// Amortize scheduling over at least 64K FFT bins per thread, including the caller.
+#[cfg(feature = "parallel")]
+fn make_pool(length: usize, rows: usize) -> Option<novtb::ThreadPool> {
+    const MIN_BINS: usize = 64 * 1024;
+    let limit = (length * rows / MIN_BINS).min(rows);
+    if limit < 2 {
+        return None;
+    }
+    let threads = std::thread::available_parallelism().ok()?.get().min(limit);
+    (threads > 1).then(|| novtb::ThreadPool::new(threads))
+}
+
 fn build_executor<T: CwtSample>(
     wavelet: Arc<dyn CwtWavelet<T> + Send + Sync>,
     peak: WaveletPeak<T>,
@@ -213,7 +257,7 @@ where
     } else {
         (filter_size, 0)
     };
-    let table_length = fft_length
+    fft_length
         .checked_mul(scales.len())
         .ok_or(ScaletError::PointerOverlow)?;
 
@@ -225,38 +269,49 @@ where
         .max(fft_forward.scratch_length());
     let real_wavelet = wavelet.is_real();
 
+    let (rows, table_length) = plan_rows(&*wavelet, &scales, &psi)?;
+    let max_band = rows
+        .iter()
+        .map(|row| row.zeros.start.max(fft_length - row.zeros.end))
+        .max()
+        .unwrap_or(0);
     let cache = if full_cache {
-        let mut current = try_vec![Complex::<T>::zero(); fft_length];
         if real_wavelet {
+            let mut current = try_vec![Complex::<T>::zero(); max_band];
             // The conjugate of a real value is the value itself, so the row normalization can be
             // folded into the table and one real number per bin is enough.
             let mut gains: Vec<T> = Vec::new();
             gains
                 .try_reserve_exact(table_length)
                 .map_err(|_| ScaletError::Allocation(table_length))?;
-            for &scale in scales.iter() {
-                wavelet.make_scaled_wavelet_into(&psi, scale, &mut current)?;
+            for (&scale, row) in scales.iter().zip(&rows) {
                 let norm = norm_factor(l1_norm, fft_length, scale);
-                gains.extend(current.iter().map(|w| w.re * norm));
+                for (band, _) in row.bands(fft_length) {
+                    let wave = &mut current[..band.len()];
+                    wavelet.make_scaled_wavelet_into(&psi[band], scale, wave)?;
+                    gains.extend(wave.iter().map(|w| w.re * norm));
+                }
             }
             WaveletCache::Real(gains)
         } else {
-            let mut built_wavelets: Vec<Complex<T>> = Vec::new();
-            built_wavelets
-                .try_reserve_exact(table_length)
-                .map_err(|_| ScaletError::Allocation(table_length))?;
-            for &scale in scales.iter() {
-                wavelet.make_scaled_wavelet_into(&psi, scale, &mut current)?;
-                built_wavelets.extend_from_slice(&current);
+            let mut built_wavelets = try_vec![Complex::<T>::zero(); table_length];
+            for (&scale, row) in scales.iter().zip(&rows) {
+                for (band, cache) in row.bands(fft_length) {
+                    wavelet.make_scaled_wavelet_into(
+                        &psi[band],
+                        scale,
+                        &mut built_wavelets[cache],
+                    )?;
+                }
             }
             WaveletCache::Complex(built_wavelets)
         }
     } else {
-        WaveletCache::None
+        WaveletCache::Uncached(psi)
     };
 
-    // Layout of the scratch buffer: signal spectrum, one padded row (padded plans only), one
-    // wavelet (plans without a cache only), FFT scratch.
+    // Signal spectrum, one padded row (padded plans only), FFT scratch, then room for
+    // the widest wavelet band (uncached plans only).
     let mut scratch_length = fft_scratch_length
         .checked_add(fft_length)
         .ok_or(ScaletError::PointerOverlow)?;
@@ -265,9 +320,9 @@ where
             .checked_add(fft_length)
             .ok_or(ScaletError::PointerOverlow)?;
     }
-    if matches!(cache, WaveletCache::None) {
+    if !full_cache {
         scratch_length = scratch_length
-            .checked_add(fft_length)
+            .checked_add(max_band)
             .ok_or(ScaletError::PointerOverlow)?;
     }
 
@@ -277,9 +332,10 @@ where
         wavelet,
         fft_forward,
         fft_inverse,
+        #[cfg(feature = "parallel")]
+        pool: make_pool(fft_length, scales.len()),
         scales,
         weights,
-        psi,
         execution_length: filter_size,
         fft_length,
         pad_left,
@@ -290,6 +346,61 @@ where
         complex_arithmetic: T::spectrum_arithmetic(),
         fft_scratch_length,
         scratch_length,
+        rows,
         cache,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CmhatWavelet, GaborWavelet, HhhatWavelet, MorletWavelet};
+
+    fn check_bands<T: CwtSample>()
+    where
+        usize: AsPrimitive<T>,
+        isize: AsPrimitive<T>,
+        f64: AsPrimitive<T>,
+    {
+        let wavelets: &[&dyn CwtWavelet<T>] = &[
+            &MorletWavelet::default(),
+            &MorletWavelet::new(6.0f64.as_()),
+            &GaborWavelet::new(0.5f64.as_(), 5.0f64.as_(), 0.75f64.as_()),
+            &GaborWavelet::default(),
+            &CmhatWavelet::new(1.0f64.as_(), 1.5f64.as_()),
+            &HhhatWavelet::default(),
+        ];
+        // Unsorted scales, including dense rows, narrow bands and a near-DC row.
+        let scales = [50.0f64, 0.5, 9.0, 23.0, 1e6, 8.0].map(|scale| scale.as_());
+        for n in [1, 255, 256] {
+            let psi = gen_psi::<T>(n).unwrap();
+            for &wavelet in wavelets {
+                let (rows, len) = plan_rows(wavelet, &scales, &psi).unwrap();
+                if n > 1 {
+                    assert!(len < n * scales.len());
+                }
+                let mut offset = 0;
+                for (&scale, row) in scales.iter().zip(rows) {
+                    let scaled: Vec<_> = psi.iter().map(|&w| w * scale).collect();
+                    let full = wavelet.make_wavelet(&scaled).unwrap();
+                    let mut actual = vec![Complex::zero(); n];
+                    for (bins, cache) in row.bands(n) {
+                        assert_eq!(cache, offset..offset + bins.len());
+                        offset += bins.len();
+                        wavelet
+                            .make_scaled_wavelet_into(&psi[bins.clone()], scale, &mut actual[bins])
+                            .unwrap();
+                    }
+                    assert_eq!(actual, full);
+                }
+                assert_eq!(offset, len);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_bands_preserve_every_nonzero_bin() {
+        check_bands::<f32>();
+        check_bands::<f64>();
+    }
 }

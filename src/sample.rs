@@ -88,6 +88,8 @@ pub trait CwtSample:
     fn atan2(self, x: Self) -> Self;
     const NEG_INFINITY: Self;
     const INFINITY: Self;
+    /// Beyond this distance exp(-x^2 / 2) rounds to zero, even with subnormals.
+    const GAUSSIAN_RADIUS: Self;
     const PI: Self;
     const FRAC_1_PI: Self;
     const TWO_PI: Self;
@@ -97,6 +99,8 @@ pub trait CwtSample:
 }
 
 impl CwtSample for f32 {
+    const GAUSSIAN_RADIUS: Self = 15.0; // exp(-112.5) < 2^-150
+
     #[inline]
     fn pow(self, other: Self) -> Self {
         f_powf(self, other)
@@ -240,6 +244,8 @@ impl CwtSample for f32 {
 }
 
 impl CwtSample for f64 {
+    const GAUSSIAN_RADIUS: Self = 39.0; // exp(-760.5) < 2^-1075
+
     #[inline]
     fn pow(self, other: Self) -> Self {
         f_pow(self, other)

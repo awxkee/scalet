@@ -165,11 +165,10 @@ pub struct CwtOptions {
     pub l1_norm: bool,
     /// Whether to compute the wavelet spectra once, when the plan is created (`false` by default).
     ///
-    /// A cached plan executes several times faster, because evaluating the wavelet costs more than
-    /// the FFT of a row. The cache holds `length * number of scales` values: real numbers
-    /// (`size_of::<T>()` each) for wavelets that report [`CwtWavelet::is_real`], which all built-in
-    /// wavelets do except a Gabor wavelet with a time shift, and complex numbers otherwise.
-    /// A 65536-sample `f64` plan with 300 scales takes about 160 MB.
+    /// Caching saves repeated wavelet evaluations when a plan is reused. The cache holds at
+    /// most `fft_length * number of scales` values. Built-in wavelets omit frequency ranges
+    /// known to be exactly zero. Each retained bin stores one real number for wavelets that
+    /// report [`CwtWavelet::is_real`] and one complex number otherwise.
     pub full_cache: bool,
 }
 
@@ -248,6 +247,11 @@ pub struct SynchrosqueezeOptions<T> {
 ///
 /// Implementors of this trait handle the pre-calculation of wavelet filters
 /// and the efficient execution of the CWT against an input signal.
+///
+/// With the optional `parallel` feature, large plans own a dedicated `novtb` thread pool.
+/// [`execute`](Self::execute) and [`execute_complex`](Self::execute_complex) reuse its workers
+/// across calls. Each worker uses its own scratch space. Methods taking caller-provided
+/// scratch buffers always run on the calling thread.
 pub trait CwtExecutor<T>
 where
     [Complex<T>]: ToOwned<Owned = Vec<Complex<T>>>,
@@ -1483,6 +1487,88 @@ mod cwt_tests {
                 .fold(0.0f32, f32::max);
             assert!(max_err < 1e-5, "full_cache should not change results, max diff: {max_err}");
         }
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn parallel_rows_match_serial_scratch_execution() {
+        // An uneven number of rows with different frequency ranges across the frame.
+        let n = 1024;
+        let scales: Vec<f32> = (1..=197).map(|i| i as f32 * 0.5).collect();
+        let real = sine_f32(20.0, 256.0, n);
+        let complex = complex_sine_f32(20.0, 256.0, n);
+        for (full_cache, padding) in [(true, CwtPadding::None), (false, CwtPadding::Reflect)] {
+            let plan = Scalet::make_cwt_with_scales_f32(
+                Arc::new(GaborWavelet::new(1.0, 5.0, 0.5)),
+                n,
+                &scales,
+                CwtScalesOptions {
+                    l1_norm: false,
+                    full_cache,
+                    padding,
+                },
+            )
+            .unwrap();
+            let mut scratch = vec![Complex::default(); plan.scratch_length()];
+            let mut serial = ScaletFrameMut {
+                data: BufferStoreMut::Owned(vec![Complex::default(); n * scales.len()]),
+                width: n,
+                height: scales.len(),
+            };
+            // Concurrent calls share the plan's workers but need independent scratch buffers.
+            let (real_frame, complex_frame) = std::thread::scope(|scope| {
+                let other = scope.spawn(|| plan.execute(&real).unwrap());
+                let complex_frame = plan.execute_complex(&complex).unwrap();
+                (other.join().unwrap(), complex_frame)
+            });
+            plan.execute_with_scratch(&real, &mut serial, &mut scratch)
+                .unwrap();
+            assert_eq!(real_frame.data.borrow(), serial.data.borrow());
+
+            plan.execute_complex_with_scratch(&complex, &mut serial, &mut scratch)
+                .unwrap();
+            assert_eq!(complex_frame.data.borrow(), serial.data.borrow());
+        }
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[test]
+    fn parallel_execution_returns_wavelet_errors() {
+        struct FailingRow(MorletWavelet<f32>);
+        impl CwtWavelet<f32> for FailingRow {
+            fn make_wavelet(&self, w: &[f32]) -> Result<Vec<Complex<f32>>, ScaletError> {
+                self.0.make_wavelet(w)
+            }
+            fn center_frequency(&self) -> f32 {
+                self.0.center_frequency()
+            }
+            fn make_scaled_wavelet_into(
+                &self,
+                w: &[f32],
+                scale: f32,
+                out: &mut [Complex<f32>],
+            ) -> Result<(), ScaletError> {
+                if scale == 17.0 {
+                    return Err(ScaletError::Generic("failed row".into()));
+                }
+                self.0.make_scaled_wavelet_into(w, scale, out)
+            }
+        }
+        let scales: Vec<_> = (1..=128).map(|i| i as f32).collect();
+        let plan = Scalet::make_cwt_with_scales_f32(
+            Arc::new(FailingRow(MorletWavelet::default())),
+            1024,
+            &scales,
+            CwtScalesOptions {
+                full_cache: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            plan.execute(&[0.0; 1024]),
+            Err(ScaletError::Generic(message)) if message == "failed row"
+        ));
     }
 
     // ------------------------------------------------------------------ //

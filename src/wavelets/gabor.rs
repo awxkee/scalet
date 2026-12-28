@@ -127,6 +127,17 @@ where
         self.mu / T::TWO_PI
     }
 
+    fn spectral_support(&self, max_omega: T) -> Option<(T, T)> {
+        // Keep the full evaluation if computing the phase could overflow.
+        if self.mx0.abs() * (max_omega + self.mu.abs()) >= T::INFINITY {
+            return None;
+        }
+        // exp(-alpha^2 d^2) has standard deviation 1 / (sqrt(2) |alpha|).
+        let half: T = 0.5f64.as_();
+        let radius = T::GAUSSIAN_RADIUS * half.sqrt() / self.alpha_s2.sqrt();
+        Some((self.mu - radius, self.mu + radius))
+    }
+
     fn make_scaled_wavelet_into(
         &self,
         omegas: &[T],

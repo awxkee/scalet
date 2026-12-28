@@ -109,6 +109,14 @@ where
         (self.mu + 1.246979603717467f64.as_()) / T::TWO_PI
     }
 
+    fn spectral_support(&self, max_omega: T) -> Option<(T, T)> {
+        let d = max_omega + self.mu.abs();
+        if d * (T::one() + d) >= T::INFINITY {
+            return None;
+        }
+        Some((self.mu, self.mu + T::GAUSSIAN_RADIUS))
+    }
+
     fn make_scaled_wavelet_into(
         &self,
         omegas: &[T],

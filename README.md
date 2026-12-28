@@ -5,15 +5,15 @@ speed, numerical robustness, and high-quality visualization.
 
 It provides fast CWT execution for `f32` and `f64`, multiple wavelet types, flexible scale generation.
 
-# Example
+## Example
 
 ```rust
 let cwt = Scalet::make_cwt_f32(
     Arc::new(MorletWavelet::new(13.4)),
     signal.len(),
     CwtOptions {
-    l1_norm: true,
-    ..Default::default()
+        l1_norm: true,
+        ..Default::default()
     },
 )?;
 let cwt_result = cwt.execute(&signal)?;
@@ -23,7 +23,7 @@ let scalogram = rgb_spectrograph_color_f32(&SpectrographFrame {
     data: std::borrow::Cow::Borrowed(cwt_result.data.borrow()),
     width: cwt_result.width,
     height: cwt_result.height,
-    },  SpectrographOptions {
+}, SpectrographOptions {
     out_width: 1920,
     out_height: 1080,
     normalizer: Normalizer::PowerSqrt,
